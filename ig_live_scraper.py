@@ -70,6 +70,20 @@ MAX_RETRY = 3
 # keyword_match.py lives next to this script
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from keyword_match import match_keywords, chunk_context  # noqa: E402
+import ui as ui_mod  # noqa: E402
+
+# The one UI object every function talks to. `main()`/`interactive()` replace it
+# once the flags are parsed; the default keeps library use (import + call)
+# completely silent on the terminal front and never raises.
+UI = ui_mod.UI(stream=sys.stdout, color="auto", plain=True, verbose=1, is_tty=False)
+
+# stdout is a TTY: the live bars only make sense there
+_console_tty = sys.stdout.isatty() if hasattr(sys.stdout, "isatty") else False
+
+
+def console_ui():
+    """The UI object printed to (may be stdout or the tty twin of a pipe)."""
+    return UI
 
 
 # ---------------------------------------------------------------------------
@@ -94,8 +108,8 @@ def _http(url, headers, data=None, timeout=40):
                 pass
             if e.code == 429:
                 wait = 30 * (attempt + 1)
-                print("    429 rate-limited, backoff %ds (try %d/%d)"
-                      % (wait, attempt + 1, MAX_RETRY))
+                UI.skip("429 rate-limited, backoff %ds (try %d/%d)"
+                        % (wait, attempt + 1, MAX_RETRY))
                 time.sleep(wait)
                 continue
             if e.code >= 500:
@@ -211,6 +225,52 @@ def get_cookie():
 # ---------------------------------------------------------------------------
 # STEP 1 — enumerate all posts (paginated)
 # ---------------------------------------------------------------------------
+# query/variables echo back the `username` we sent plus a code 4630001 and a
+# human description such as "User lookup returned null".
+_USER_NOT_FOUND_CODES = (4630001, 1554018, 100, 0)
+_USER_NOT_FOUND_RE = re.compile(
+    r"user\s+(not\s+found|lookup\s+returned\s+null|does\s+not\s+exist)"
+    r"|userlookup|account\s+(not\s+found|does\s+not\s+exist)", re.I)
+
+
+class AccountNotFound(Exception):
+    """The GraphQL walk returned nothing because `username` does not exist."""
+
+
+def _page_error_text(page):
+    """Compact text of every `errors` entry a GraphQL page carried."""
+    parts = []
+    for err in (page.get("errors") or []):
+        if isinstance(err, dict):
+            parts.append("%s %s %s" % (err.get("code") or "", err.get("message") or "",
+                                       err.get("description") or ""))
+        else:
+            parts.append(str(err))
+    return " ".join(parts).strip()
+
+
+def page_user_missing(page):
+    """True when this GraphQL page says the account itself does not exist.
+
+    Distinct from a rate-limit / dead-cookie failure (raised as RuntimeError by
+    `_http`): here the request SUCCEEDED and Instagram answered "no such user",
+    which is a user error and must not be reported as an empty successful run.
+    """
+    for err in (page.get("errors") or []):
+        if not isinstance(err, dict):
+            continue
+        path = [str(p) for p in (err.get("path") or [])]
+        desc = str(err.get("description") or "")
+        msg = str(err.get("message") or "")
+        if "user_timeline" in " ".join(path).lower():
+            return True
+        if err.get("code") in _USER_NOT_FOUND_CODES and (
+                _USER_NOT_FOUND_RE.search(desc) or _USER_NOT_FOUND_RE.search(msg)):
+            return True
+    text = _page_error_text(page)
+    return bool(text and _USER_NOT_FOUND_RE.search(text))
+
+
 def fetch_posts_page(username, after=None):
     variables = {
         "after": after,
@@ -256,13 +316,17 @@ def page_duration(node):
     return days * 86400 + hours * 3600 + mins * 60 + secs
 
 
-def enumerate_posts(username, max_pages):
+def enumerate_posts(username, max_pages, on_page=None):
     """Yield every post node, walking the cursor until has_next_page is false.
 
     `max_pages` <= 0 means UNBOUNDED: walk all pages (that is the default now,
     because live archives are buried deep in the timeline). The loop always
     terminates on `has_next_page` false, on empty edges, or when the cursor
     stops advancing -- an explicit cap is still honoured when max_pages > 0.
+
+    `on_page(page, fresh_count, running_total, has_next)` drives the UI spinner:
+    the total number of pages is unknown while walking, so the caller stays in
+    its indeterminate phase.
     """
     after = None
     seen = set()
@@ -270,12 +334,14 @@ def enumerate_posts(username, max_pages):
     page = 0
     while True:
         if max_pages > 0 and page >= max_pages:
-            print("  page cap reached (--max-pages %d)" % max_pages)
+            UI.skip("page cap reached (--max-pages %d)" % max_pages)
             break
         page += 1
         data = fetch_posts_page(username, after)
         if data.get("errors"):
-            print("    GraphQL errors: %s" % json.dumps(data["errors"])[:200])
+            UI.debug("GraphQL errors: %s" % json.dumps(data["errors"])[:200])
+        if page_user_missing(data):
+            raise AccountNotFound(_page_error_text(data))
         conn = (data.get("data") or {}).get(
             "xdt_api__v1__feed__user_timeline_graphql_connection") or {}
         edges = conn.get("edges") or []
@@ -287,11 +353,12 @@ def enumerate_posts(username, max_pages):
                 fresh.append(node)
         total += len(fresh)
         pi = conn.get("page_info") or {}
-        print("  page %d: %d posts (running total %d), has_next=%s"
-              % (page, len(fresh), total, pi.get("has_next_page")))
+        has_next = bool(pi.get("has_next_page"))
+        if on_page:
+            on_page(page, len(fresh), total, has_next)
         for node in fresh:
             yield node
-        if not pi.get("has_next_page") or not edges:
+        if not has_next or not edges:
             break
         cursor = pi.get("end_cursor")
         if not cursor or cursor == after:
@@ -476,28 +543,31 @@ def resolve_cookie(allow_prompt=False):
             try:
                 cookie = load_cookie_from_file(path)
             except ValueError as e:
-                print("cookie: %s" % e)
+                UI.warn("cookie: %s" % e)
                 continue
             if cookie:
                 source = "%s (cookie file)" % os.path.abspath(path)
                 break
     if cookie:
         # never echo the value itself, only where it came from
-        print("cookie: loaded from %s (%d names)" % (source, cookie.count("=")))
+        UI.ok("cookie: loaded from %s (%d names)" % (source, cookie.count("=")))
         _COOKIE = cookie          # so get_cookie()/web_headers/mobile_headers see it
         return cookie, source
     return None, None
 
 def cookie_help():
-    print("cookie: NONE found.", file=sys.stderr)
-    print("  Provide one of these (a sessionid is a full-account credential,"
-          " never commit it):", file=sys.stderr)
-    print("    * --cookie \"sessionid=...; ds_user_id=...; csrftoken=...\"", file=sys.stderr)
-    print("    * set the IG_COOKIE environment variable", file=sys.stderr)
-    print("    * create cookies.txt next to this script (Netscape/yt-dlp format,"
-          " or one raw cookie line)", file=sys.stderr)
-    print("  Grab the values from your browser's DevTools on instagram.com"
-          " (Application -> Cookies).", file=sys.stderr)
+    for text in (
+        "cookie: NONE found.",
+        "  Provide one of these (a sessionid is a full-account credential,"
+        " never commit it):",
+        "    * --cookie \"sessionid=...; ds_user_id=...; csrftoken=...\"",
+        "    * set the IG_COOKIE environment variable",
+        "    * create cookies.txt next to this script (Netscape/yt-dlp format,"
+        " or one raw cookie line)",
+        "  Grab the values from your browser's DevTools on instagram.com"
+        " (Application -> Cookies).",
+    ):
+        print(text, file=sys.stderr)
 
 def cache_path(cache_dir, code):
     """Path of the cached raw .srt for `code` (the file's content is the srt)."""
@@ -585,7 +655,14 @@ def run_pipeline(cfg):
     """Scrape or re-match, then print the summary. Returns the stats dict.
 
     cfg keys: account, keywords, out, cache_dir, max_pages, limit_videos,
-    min_duration_sec, from_cache, refresh.
+    min_duration_sec, from_cache, refresh, feed.
+
+    Raises `AccountNotFound` when Instagram answers "User lookup returned null"
+    -- the caller turns that into a non-zero exit, never an empty success.
+
+    Every line goes through the module-level `UI`, so the whole run renders
+    identically in a TTY (live single-line bar) and in a pipe/log (one line per
+    event) -- see `ui.py`.
     """
     keywords = cfg["keywords"]
     outdir, cache_dir = cfg["out"], cfg["cache_dir"]
@@ -593,54 +670,93 @@ def run_pipeline(cfg):
     started = time.time()
     stats = {"posts": 0, "videos": 0, "inspected": 0, "live": 0, "kept": 0,
              "reel_skipped": 0, "short_skipped": 0, "no_caption_track": 0,
-             "errors": 0, "cache_hits": 0, "cache_size": 0}
-    rows = []
+             "errors": 0, "cache_hits": 0, "cache_size": 0,
+             "transcripts": 0, "matches": 0, "feed_lines": 0}
+    rows, work = [], []   # rows: kept table; work: (src, raw, item, dur, locale, caption)
+    feed = cfg.get("feed", 3)      # inline hits printed per kept archive
 
-    work = []          # [(node_or_None, raw, item, duration, locale, caption)]
+    UI.step("[cache] %s" % os.path.abspath(cache_dir),
+            "%d transcript file(s) on disk" % _count_srts(cache_dir))
     if cfg["from_cache"]:
         entries = cache_load(cache_dir)
         stats["cache_size"] = len(entries)
-        print("[CACHE] %s: %d cached transcript(s) -- no Instagram request is made"
-              % (os.path.abspath(cache_dir), len(entries)))
+        UI.ok("using %d cached transcript(s) -- no Instagram request is made"
+              % len(entries))
         for ent in entries:
             meta = ent["meta"]
             work.append((meta, ent["srt"], None, meta.get("duration_seconds"),
                          meta.get("locale"), meta.get("caption") or ""))
     else:
-        print("\n[STEP 1] enumerating posts (max-pages=%s)"
-              % (cfg["max_pages"] or "all"))
-        posts = list(enumerate_posts(cfg["account"], cfg["max_pages"]))
+        UI.step("[1/6] enumerating %s" % cfg["account"],
+                "max-pages=%s" % (cfg["max_pages"] or "ALL"))
+
+        def on_page(page, fresh, total, has_next):
+            """Indeterminate phase: page count is unknown until has_next is false."""
+            stats["posts"] = total
+            UI.debug("page %d: %d post(s), running total %d, has_next=%s"
+                     % (page, fresh, total, has_next))
+            UI.tick("walking page %d\u2026 posts: %d" % (page + 1, total), 1, 0)
+
+        video_count = [0]
+
+        def count_videos():
+            """Tee the generator so the post count is known once enumeration ends."""
+            for node in enumerate_posts(cfg["account"], cfg["max_pages"], on_page):
+                if node.get("media_type") == 2:
+                    video_count[0] += 1
+                yield node
+
+        UI.start("walking pages\u2026 (total posts unknown)")
+        try:
+            posts = list(count_videos())
+        except AccountNotFound:
+            UI.stop()
+            raise
+        UI.stop()
+        if not posts:
+            # zero posts + no explicit GraphQL error still means "nothing to do",
+            # but never claim keyword misses for an account we never read
+            UI.fail("account '%s' returned 0 posts -- check the username (public"
+                    " account?)" % cfg["account"])
+            raise AccountNotFound("0 posts")
+        UI.ok("enumerated %d post(s), %d video post(s)" % (len(posts), video_count[0]))
         videos = [p for p in posts if p.get("media_type") == 2]
         stats["posts"], stats["videos"] = len(posts), len(videos)
-        print("  total posts: %d, video posts: %d" % (len(posts), len(videos)))
 
-        print("\n[STEP 2-6] probing videos (cache=%s%s)"
-              % (os.path.abspath(cache_dir), ", refresh=on" if cfg["refresh"] else ""))
+        UI.step("[2-6/6] probing %d video post(s)" % len(videos),
+                "cache=%s%s" % (os.path.abspath(cache_dir),
+                                ", refresh=on" if cfg["refresh"] else ""))
         # the raw .srt is cached for EVERY live archive, matched or not, so a
         # later --from-cache run with new keywords needs no network at all
+        #
+        # this is the long phase (one network round trip per video), so it keeps
+        # the bar DETERMINATE from here on: done = inspected, total = videos.
+        # The total is fixed while we walk `videos`, so the bar never rewinds.
+        UI.tick("probing", 0, len(videos), force=True)
         for node in videos:
             if cfg["limit_videos"] and stats["inspected"] >= cfg["limit_videos"]:
-                print("  limit-videos reached (%d), stopping" % cfg["limit_videos"])
+                UI.skip("limit-videos reached (%d), stopping" % cfg["limit_videos"])
                 break
             stats["inspected"] += 1
             code, pk = node["code"], str(node.get("pk"))
             mpd_dur = page_duration(node)
+            UI.tick("probing %s" % code, 1, len(videos))
 
             if mpd_dur is not None and mpd_dur < cfg["min_duration_sec"]:
                 stats["short_skipped"] += 1
-                print("  %s: SKIP reel (dash duration %.1fs < %.0fs)"
-                      % (code, mpd_dur, cfg["min_duration_sec"]))
+                UI.skip("%s: SKIP reel (dash duration %.1fs < %.0fs)"
+                        % (code, mpd_dur, cfg["min_duration_sec"]))
                 continue
 
             cached = None if cfg["refresh"] else cache_path(cache_dir, code)
             if cached and os.path.isfile(cached):
                 stats["cache_hits"] += 1
-                print("  %s: cache hit -- reusing %s" % (code, cached))
+                UI.ok("%s: cache hit -- reusing %s" % (code, cached))
                 try:
                     with open(cached, "rb") as fh:
                         raw = fh.read()
                 except OSError as e:
-                    print("  %s: ERROR cache read: %s" % (code, describe_http_error(e)))
+                    UI.fail("%s: ERROR cache read: %s" % (code, describe_http_error(e)))
                     stats["errors"] += 1
                     continue
                 mpath = os.path.join(cache_dir, "%s.json" % code)
@@ -662,17 +778,17 @@ def run_pipeline(cfg):
                 item = media_info(pk)
             except Exception as e:
                 stats["errors"] += 1
-                print("  %s: ERROR media-info: %s" % (code, describe_http_error(e)))
+                UI.fail("%s: ERROR media-info: %s" % (code, describe_http_error(e)))
                 continue
             if not item:
                 stats["errors"] += 1
-                print("  %s: ERROR empty media-info" % code)
+                UI.fail("%s: ERROR empty media-info" % code)
                 continue
 
             if not item.get("is_post_live_clips_media"):
                 stats["reel_skipped"] += 1
-                print("  %s: SKIP normal reel (is_post_live_clips_media=false, %.1fs)"
-                      % (code, item.get("video_duration") or mpd_dur or 0.0))
+                UI.skip("%s: SKIP normal reel (is_post_live_clips_media=false, %.1fs)"
+                        % (code, item.get("video_duration") or mpd_dur or 0.0))
                 continue
 
             stats["live"] += 1
@@ -680,59 +796,64 @@ def run_pipeline(cfg):
                 uri, locale = resolve_subtitle(item, pk)
             except Exception as e:
                 stats["errors"] += 1
-                print("  %s: ERROR subtitle lookup: %s" % (code, describe_http_error(e)))
+                UI.fail("%s: ERROR subtitle lookup: %s" % (code, describe_http_error(e)))
                 continue
             if not locale:
                 stats["no_caption_track"] += 1
-                print("  %s: SKIP live archive, no video_subtitles_locale (no caption track)"
-                      % code)
+                UI.skip("%s: SKIP live archive, no video_subtitles_locale (no caption track)"
+                        % code)
                 continue
             if not uri:
                 stats["no_caption_track"] += 1
-                print("  %s: SKIP live archive, locale=%s but no subtitle track" % (code, locale))
+                UI.skip("%s: SKIP live archive, locale=%s but no subtitle track"
+                        % (code, locale))
                 continue
 
             duration = item.get("video_duration") or mpd_dur or 0.0
-            print("  %s: LIVE \u2713, locale=%s, uri found, duration=%.1fs"
+            UI.ok("%s: LIVE, locale=%s, uri found, duration=%.1fs"
                   % (code, locale, duration))
 
             try:
+                UI.tick("downloading subtitle %s" % code, 0)
                 raw = download_srt(uri)
             except Exception as e:
                 stats["errors"] += 1
-                print("  %s: ERROR srt download: %s" % (code, describe_http_error(e)))
+                UI.fail("%s: ERROR srt download: %s" % (code, describe_http_error(e)))
                 continue
             caption = (node.get("caption") or {}).get("text") or ""
             try:
                 cache_save(cache_dir, code, raw, node, item, duration, locale, caption)
             except OSError as e:
-                print("  %s: WARN could not write cache: %s" % (code, e))
+                UI.warn("%s: WARN could not write cache: %s" % (code, e))
             work.append((node, raw, item, duration, locale, caption))
 
     total = len(work)
-    print("\n[MATCH] %d transcript(s) against %s" % (total, keywords))
+    stats["transcripts"] = total
+    UI.step("[matching] %d transcript(s)" % total, "keywords: %s" % ", ".join(keywords))
     if not total:
-        print("  nothing to match (empty cache or no caption tracks found)")
+        UI.skip("nothing to match (empty cache or no caption tracks found)")
 
+    UI.start("matching\u2026")
     for i, (src, raw, item, duration, locale, caption) in enumerate(work, 1):
         code = src["code"] if isinstance(src, dict) else src["code"]
+        UI.tick("matching %s" % code, 1, total)
         try:
             cues, text = prep_cues(raw)
             matches = match_keywords(text, keywords)
         except Exception as e:
             stats["errors"] += 1
-            print("  %s: ERROR parse/match: %s" % (code, e))
+            UI.fail("%s: ERROR parse/match: %s" % (code, e))
             continue
+        chars = "%.1fk chars of transcript" % (len(text) / 1000.0)
         if not matches:
-            print("  [%d/%d] %s: no keyword match (%.1fk chars of transcript)"
-                  % (i, total, code, len(text) / 1000.0))
+            UI.debug("%s: no keyword match (%s)" % (code, chars))
             # a scraped archive with no hit is STILL cached, so a later
             # --from-cache run with other keywords needs no re-download
             if not cfg["from_cache"]:
                 try:
                     cache_save(cache_dir, code, raw, src, item, duration, locale, caption)
                 except OSError as e:
-                    print("  %s: WARN could not write cache: %s" % (code, e))
+                    UI.warn("%s: WARN could not write cache: %s" % (code, e))
             continue
         try:
             payload = write_result(outdir, src, item, raw, cues, matches, duration)
@@ -741,35 +862,63 @@ def run_pipeline(cfg):
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
         except Exception as e:
             stats["errors"] += 1
-            print("  %s: ERROR writing output: %s" % (code, e))
+            UI.fail("%s: ERROR writing output: %s" % (code, e))
             continue
         stats["kept"] += 1
+        hits = payload["matches"]
+        stats["matches"] += len(hits)
+        stats["feed_lines"] += 1
         kws = ", ".join("%s(%s)x%d" % (m["keyword"], m["matched"], m["count"]) for m in matches)
         n_ctx = sum(len(v) for v in payload["contexts"].values())
-        print("  [%d/%d] %s: KEPT \u2014 %s | contexts=%d" % (i, total, code, kws, n_ctx))
+        UI.ok("%s: KEPT -- %s | contexts=%d | %s"
+              % (code, kws, n_ctx, chars))
+        # the live match feed: hits as they land, timestamp + post URL
+        if feed and hits:
+            for hit in hits[:feed]:
+                UI.match_line(code, hit["time"], hit["text"], hit["url"])
+            if len(hits) > feed:
+                UI.info("... %d more hit(s) for %s in %s.json"
+                        % (len(hits) - feed, code, code))
         rows.append((code, duration or 0.0, kws, n_ctx))
+    UI.stop()
 
     elapsed = time.time() - started
-    print("\n[SUMMARY]")
+    UI.step("[summary]")
     if rows:
-        w = max(len(r[0]) for r in rows + [("code",)]) + 2
-        print("  %-*s | %10s | %-40s | %s"
-              % (w, "code", "duration", "matched keywords", "contexts"))
-        print("  " + "-" * (w + 70))
-        for code, dur, kws, n_ctx in rows:
-            print("  %-*s | %9.0fs | %-40s | %d" % (w, code, dur, kws[:40], n_ctx))
+        UI.table(
+            ["code", "duration", "length", "matched keywords", "hits"],
+            [(code, ui_mod.hms(dur), ui_mod.human_dur(dur),
+              kws, str(n_ctx)) for code, dur, kws, n_ctx in rows],
+            aligns=["left", "right", "right", "left", "right"],
+            title="%d live archive(s) matched -- output in %s"
+                  % (len(rows), os.path.abspath(outdir)))
     else:
-        print("  no live archive matched any keyword")
+        UI.skip("no live archive matched any keyword")
 
-    print("\n  mode=%s posts=%d videos=%d inspected=%d live_archives=%d kept=%d"
-          % ("cache" if cfg["from_cache"] else "scrape", stats["posts"], stats["videos"],
-             stats["inspected"], stats["live"], stats["kept"]))
-    print("  reel_skipped=%d short_skipped=%d no_caption_track=%d errors=%d"
-          " cache_hits=%d cache_size=%d"
-          % (stats["reel_skipped"], stats["short_skipped"], stats["no_caption_track"],
-             stats["errors"], stats["cache_hits"], stats["cache_size"]))
-    print("  elapsed %.1fs -> output in %s" % (elapsed, os.path.abspath(outdir)))
+    UI.line()
+    UI.kv("mode", "cache" if cfg["from_cache"] else "scrape", 13)
+    UI.kv("posts", "%d (videos: %d)" % (stats["posts"], stats["videos"]), 13)
+    UI.kv("inspected", "%d | live_archives=%d | kept=%d"
+          % (stats["inspected"], stats["live"], stats["kept"]), 13)
+    UI.kv("keywords", "%d hit(s) across %d transcript(s)"
+          % (stats["matches"], stats["kept"]), 13)
+    UI.kv("skipped", "reel=%d short=%d no_caption=%d"
+          % (stats["reel_skipped"], stats["short_skipped"], stats["no_caption_track"]),
+          13, value_style="yellow" if (stats["reel_skipped"] + stats["short_skipped"]
+                                       + stats["no_caption_track"]) else None)
+    UI.kv("errors", str(stats["errors"]), 13,
+          value_style="red" if stats["errors"] else None)
+    UI.kv("cache", "hits=%d size=%d" % (stats["cache_hits"], stats["cache_size"]), 13)
+    UI.kv("elapsed", "%s -> %s" % (ui_mod.human_dur(elapsed), os.path.abspath(outdir)), 13)
     return stats
+
+
+def _count_srts(directory):
+    """How many cached transcripts are on disk (0 when the dir is missing)."""
+    try:
+        return len([n for n in os.listdir(directory) if n.endswith(".srt")])
+    except OSError:
+        return 0
 
 # ---------------------------------------------------------------------------
 # INTERACTIVE MODE
@@ -783,52 +932,28 @@ def ask(prompt, default=None):
     A piped stdin that runs dry MUST NOT spin: EOFError is normalised into
     StdinClosed and handled once, at the top of interactive()/main().
     """
-    suffix = " [%s]" % default if default not in (None, "") else ""
-    while True:
-        try:
-            raw = input("%s%s: " % (prompt, suffix)).strip()
-        except EOFError:
-            raise StdinClosed()
-        if raw:
-            return raw
-        if default is not None:
-            return default
-        print("  cannot be empty -- try again")
+    try:
+        return UI.ask(prompt, default)
+    except EOFError:
+        raise StdinClosed()
 
 def ask_yes(prompt, default=False):
-    while True:
-        try:
-            raw = input("%s [%s]: " % (prompt, "Y/n" if default else "y/N")).strip().lower()
-        except EOFError:
-            raise StdinClosed()
-        if not raw:
-            return default
-        if raw in ("y", "yes"):
-            return True
-        if raw in ("n", "no"):
-            return False
-        print("  please answer y or n")
+    try:
+        return UI.ask_yes(prompt, default)
+    except EOFError:
+        raise StdinClosed()
 
 def ask_int(prompt, default):
-    while True:
-        raw = ask(prompt, _fmt_num(default))
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            print("  not a number -- try again")
-            continue
-        if value < 0:
-            print("  must be >= 0 (0 = unlimited)")
-            continue
-        return value
+    try:
+        return UI.ask_int(prompt, default, 0, hint="0 = unlimited")
+    except EOFError:
+        raise StdinClosed()
 
 def ask_float(prompt, default):
-    while True:
-        raw = ask(prompt, _fmt_num(default))
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            print("  not a number -- try again")
+    try:
+        return UI.ask_float(prompt, default, 0.0)
+    except EOFError:
+        raise StdinClosed()
 
 def _fmt_num(value):
     """1200.0 -> '1200', 1200.5 -> '1200.5' (defaults stay typeable as shown)."""
@@ -853,120 +978,154 @@ def interactive(cfg_defaults):
         print("\nstdin closed -- nothing was run", file=sys.stderr)
         return 0
 
-def _interactive(cfg_defaults):
-    print("=" * 64)
-    print("Instagram LIVE-ARCHIVE transcript scraper -- interactive mode")
-    print("Enter accepts the [default]. Ctrl-C aborts at any time.")
-    print("=" * 64)
+def _ask_username():
+    def check(raw):
+        if not raw.lstrip("@"):
+            return False, "username cannot be empty"
+        if any(c.isspace() for c in raw):
+            return False, "username cannot contain spaces"
+        return True, ""
+    return UI.ask("Instagram username (leading @ is stripped)",
+                  validate=check).lstrip("@")
 
-    account = ask("Instagram username (leading @ is stripped)")
-    account = account.lstrip("@") if account else account
-    while not account:
-        print("  username cannot be empty")
-        account = ask("Instagram username (leading @ is stripped)")
-        account = account.lstrip("@") if account else account
+def _ask_keywords(default_raw=""):
+    UI.line(UI.c("   keywords are comma-separated; matching is a SUBSTRING inside a",
+                 "grey"))
+    UI.line(UI.c("   word, so `cekuk,ceguk` also finds `cegukan`/`nyeguk` -- and", "grey"))
+    UI.line(UI.c("   `mas` also matches `emas`. Use short stems to catch more forms.", "grey"))
 
-    cookie, _ = resolve_cookie(allow_prompt=True)
-    if not cookie:
-        cookie_help()
-        if not ask_yes("Paste a cookie string now?", default=False):
-            print("no cookie -> cannot continue", file=sys.stderr)
-            return 2
+    def check(raw):
+        return (bool(parse_keywords(raw)), "need at least one keyword")
+    return parse_keywords(UI.ask("keywords (comma-separated)", default_raw or None, check))
+
+def _ask_cookie(allow_prompt):
+    """Returns the cookie string, or None when the user cannot supply one."""
+    cookie, _ = resolve_cookie(allow_prompt=allow_prompt)
+    if cookie:
+        return cookie
+    cookie_help()
+    if not allow_prompt or not ask_yes("Paste a cookie string now?", default=False):
+        return None
+    try:
+        pasted = UI.ask_secret()
+    except EOFError:
+        raise StdinClosed()
+    if not pasted:
+        return None
+    UI.ok("cookie: accepted from prompt (%d names, value not shown)" % pasted.count("="))
+    if ask_yes("Write it to cookies.txt? (plaintext account credential!)", default=False):
+        target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
         try:
-            pasted = input("cookie (paste, then Enter): ").strip()
-        except EOFError:
-            print()
-            pasted = ""
-        if not pasted:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(pasted + "\n")
+            UI.warn("cookie: written to %s -- it is a credential, keep it gitignored"
+                    " and never commit it" % target)
+        except OSError as e:
+            UI.fail("cookie: could not write %s: %s" % (target, e))
+    return pasted
+
+def _choose_source(cfg_defaults, cfg):
+    """Numbered menu for the search mode. Returns (label, cache_dir)."""
+    cached = cache_load(cfg_defaults["cache_dir"])
+    cache_dir = cfg_defaults["cache_dir"]
+    if not cached:
+        UI.skip("no cache at %s yet -- this run will scrape Instagram"
+                % os.path.abspath(cache_dir))
+        cache_dir = UI.ask("cache dir (raw .srt kept here)", cache_dir)
+        return "full scrape (all posts)", cache_dir, False, False
+    options = [
+        ("cache", "use the %d cached transcript(s)" % len(cached),
+         "no Instagram request, seconds"),
+        ("scrape", "scrape Instagram, keep whatever is already cached", "resumes where it stopped"),
+        ("refresh", "scrape Instagram and re-download everything", "ignores the cache"),
+    ]
+    choice, label = UI.menu("source", options, default="cache",
+                            note="cache: %s" % os.path.abspath(cache_dir))
+    if choice == "cache":
+        return label, cache_dir, True, False
+    cache_dir = UI.ask("cache dir (raw .srt kept here)", cache_dir)
+    return label, cache_dir, False, choice == "refresh"
+
+def _interactive(cfg_defaults):
+    UI.banner(cfg_defaults.get("account") or "?", cfg_defaults.get("keywords") or ["?"],
+              "interactive setup", "checking\u2026")
+    UI.line(UI.c("   Enter accepts the [default]. Ctrl-C aborts at any time.", "grey"))
+
+    account = cfg_defaults.get("account") or _ask_username()
+    cookie, _ = resolve_cookie(allow_prompt=False)
+    need_cookie = not cfg_defaults.get("from_cache")
+    if not cookie and need_cookie:
+        cookie = _ask_cookie(allow_prompt=True)
+        if not cookie:
             print("no cookie -> cannot continue", file=sys.stderr)
             return 2
-        _COOKIE = pasted
-        print("cookie: accepted from prompt (%d names, value not shown)" % pasted.count("="))
-        if ask_yes("Write it to cookies.txt? (plaintext account credential!)", default=False):
-            target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
-            try:
-                with open(target, "w", encoding="utf-8") as fh:
-                    fh.write(pasted + "\n")
-                print("cookie: written to %s -- it is a credential, keep it gitignored and"
-                      " never commit it" % target)
-            except OSError as e:
-                print("cookie: could not write %s: %s" % (target, e))
 
     cfg = dict(cfg_defaults)
     cfg["account"] = account
     first = True
     while True:
-        print("\n--- %s ---" % ("search" if first else "search again"))
-        print("keywords: comma-separated. Matching is SUBSTRING inside a word, so")
-        print("`cekuk,ceguk` also finds `cegukan` / `nyeguk` -- add a shorter stem")
-        print("to catch more forms. Keep matching semantics in mind: `mas` also")
-        print("matches `emas`.")
-        raw_kw = ask("keywords (comma-separated)")
-        keywords = parse_keywords(raw_kw)
-        while not keywords:
-            print("  need at least one keyword")
-            keywords = parse_keywords(ask("keywords (comma-separated)"))
-        cfg["keywords"] = keywords
-
+        UI.step("- %s -" % ("search" if first else "search again"))
+        cfg["keywords"] = _ask_keywords(",".join(cfg_defaults.get("keywords") or []))
         if first:
-            cfg["out"] = ask("output dir", cfg_defaults["out"]) or cfg_defaults["out"]
-            cfg["max_pages"] = ask_int(
-                "max GraphQL pages to walk (0 = ALL PAGES until has_next_page is false)",
-                cfg_defaults["max_pages"])
-            cfg["min_duration_sec"] = ask_float(
-                "min duration seconds (shorter videos are skipped)",
-                cfg_defaults["min_duration_sec"])
-            cached = cache_load(cfg["cache_dir"])
-            mode = "all scraped posts"
-            if cached:
-                choice = ask("search mode: c=re-use the %d cached transcript(s) in %s,"
-                             " s=scrape Instagram, r=re-download everything"
-                             " (ignores cache)" % (len(cached), os.path.abspath(cfg["cache_dir"])),
-                             "c")
-                if choice.lower().startswith("c"):
-                    mode, cfg["from_cache"], cfg["refresh"] = "cached transcripts only", True, False
-                elif choice.lower().startswith("r"):
-                    mode, cfg["from_cache"], cfg["refresh"] = "full re-download", False, True
-                else:
-                    mode, cfg["from_cache"], cfg["refresh"] = "full scrape", False, False
-                    cfg["cache_dir"] = ask("cache dir (raw .srt kept here)",
-                                           cfg_defaults["cache_dir"]) or cfg_defaults["cache_dir"]
-            else:
-                print("  no cache at %s yet -- first run will scrape Instagram"
-                      % os.path.abspath(cfg["cache_dir"]))
-                cfg["cache_dir"] = ask("cache dir (raw .srt kept here)",
-                                       cfg_defaults["cache_dir"]) or cfg_defaults["cache_dir"]
-                cfg["from_cache"], cfg["refresh"] = False, False
+            cfg["out"] = UI.ask("output dir", cfg_defaults["out"])
+            source, cache_dir, from_cache, refresh = _choose_source(cfg_defaults, cfg)
+            cfg["cache_dir"], cfg["from_cache"], cfg["refresh"] = cache_dir, from_cache, refresh
+            if not from_cache:
+                cfg["max_pages"] = UI.ask_int(
+                    "max GraphQL pages to walk (0 = ALL pages until has_next_page is false)",
+                    cfg_defaults["max_pages"], 0, hint="24 posts per page")
+                cfg["min_duration_sec"] = UI.ask_float(
+                    "min duration seconds (shorter videos are skipped)",
+                    cfg_defaults["min_duration_sec"], 0.0,
+                    hint="live archives are usually 3000s+")
         else:
+            source = "cached transcripts only (no Instagram request)"
             cfg["from_cache"], cfg["refresh"] = True, False
-            mode = "cached transcripts only (no Instagram request)"
 
-        print("\n" + "-" * 64)
-        print("  account     : %s" % cfg["account"])
-        print("  keywords    : %s" % ", ".join(cfg["keywords"]))
-        print("  out dir     : %s" % os.path.abspath(cfg["out"]))
-        print("  cache dir   : %s" % os.path.abspath(cfg["cache_dir"]))
-        print("  source      : %s" % mode)
+        review = [
+            ("account", cfg["account"]),
+            ("keywords", ", ".join(cfg["keywords"])),
+            ("out dir", os.path.abspath(cfg["out"])),
+            ("cache dir", os.path.abspath(cfg["cache_dir"])),
+            ("source", source),
+        ]
         if not cfg["from_cache"]:
-            print("  max pages   : %s" % (cfg["max_pages"] or "ALL"))
-            print("  min duration: %gs" % cfg["min_duration_sec"])
-        print("-" * 64)
+            review.append(("max pages", str(cfg["max_pages"] or "ALL")))
+            review.append(("min duration", "%gs" % cfg["min_duration_sec"]))
+        review.append(("cookie", UI.c("loaded (value never shown)", "green")
+                       if (_COOKIE or cookie) else "(not needed)"))
+        UI.review(review, "review -- run this?")
+
         if not ask_yes("run this?", default=True):
-            print("aborted -- nothing was run")
+            UI.warn("aborted -- nothing was run")
             if first:
                 return 0
             if not ask_yes("search again?", default=False):
                 return 0
             continue
 
-        run_pipeline(cfg)
+        try:
+            stats = run_pipeline(cfg)
+        except AccountNotFound as e:
+            # a bad username is the user's typo, not a crash: re-ask on the spot
+            UI.fail("error: %s" % _account_error_msg(cfg["account"], str(e)))
+            if cfg["from_cache"] or not ask_yes("try another username?", default=True):
+                return 2
+            cfg["account"] = _ask_username()
+            continue
         first = False
+        UI.next_steps([
+            "%d transcript file(s) + .json in %s" % (stats["kept"],
+                                                     os.path.abspath(cfg["out"])),
+            UI.c("python ig_live_scraper.py --from-cache --account %s --keywords %s --out %s"
+                 % (cfg["account"], ",".join(cfg["keywords"]), cfg["out"]), "grey"),
+        ])
         if not ask_yes("\nsearch AGAIN with different keywords (re-uses the local cache,"
                        " no re-download)?", default=False):
             return 0
 
-def main():
-    global _COOKIE
+def main(argv=None):
+    global _COOKIE, UI
     ap = argparse.ArgumentParser(
         description="Scrape Instagram LIVE-ARCHIVE transcripts and fuzzy-match keywords."
                     " Run with no arguments for the interactive prompt.")
@@ -989,9 +1148,30 @@ def main():
                     help="match the cached .srt files only; never touch Instagram")
     ap.add_argument("--refresh", action="store_true",
                     help="ignore the cache and re-download every subtitle")
-    args = ap.parse_args()
+    ap.add_argument("--feed", type=int, default=3, metavar="N",
+                    help="inline match lines printed per kept archive, 0 = none (default 3)")
+    ui_group = ap.add_argument_group("terminal UI")
+    ui_group.add_argument("--no-color", action="store_true",
+                          help="disable ANSI colour (also: NO_COLOR env, TERM=dumb)")
+    ui_group.add_argument("--color", action="store_true",
+                          help="force ANSI colour even when stdout is not a TTY")
+    ui_group.add_argument("--quiet", action="store_true",
+                          help="print only the final results (implies --plain)")
+    ui_group.add_argument("--plain", action="store_true",
+                          help="no bars/spinners/cursor tricks: one line per event"
+                               " (logs, CI, redirects)")
+    ap.add_argument("--force-progress", action="store_true",
+                    help="emit the live single-line bar even when stdout is not a TTY"
+                         " (for tools/tests that consume the CR stream)")
+
+    args = ap.parse_args(argv)
 
     _COOKIE = args.cookie or None
+    interactive_mode = args.interactive or (args.account is None and args.keywords is None)
+    color = "off" if (args.no_color or args.plain or args.quiet) else \
+            ("on" if args.color else "auto")
+    UI = _make_ui(color=color, plain=args.plain or args.quiet, quiet=args.quiet,
+                  force_progress=args.force_progress, force_color=args.color)
     defaults = {
         "account": None,
         "keywords": [],
@@ -1002,8 +1182,11 @@ def main():
         "min_duration_sec": args.min_duration_sec,
         "from_cache": args.from_cache,
         "refresh": args.refresh,
+        "feed": args.feed,
     }
-    if args.interactive or (args.account is None and args.keywords is None):
+    if interactive_mode:
+        defaults["account"] = args.account.lstrip("@") if args.account else None
+        defaults["keywords"] = parse_keywords(args.keywords)
         try:
             return interactive(defaults)
         except StdinClosed:
@@ -1020,15 +1203,56 @@ def main():
     if not cookie:
         if args.from_cache:
             # --from-cache never touches Instagram, so a cookie is optional
-            print("cookie: none -- not needed for --from-cache (cached .srt only)")
+            UI.skip("cookie: none -- not needed for --from-cache (cached .srt only)")
         else:
             cookie_help()
             return 2
 
     defaults["account"] = args.account.lstrip("@")
     defaults["keywords"] = keywords
-    run_pipeline(defaults)
+    if not args.quiet:
+        UI.banner(defaults["account"], keywords,
+                  "cache only (%s)" % os.path.abspath(args.cache_dir) if args.from_cache
+                  else "scrape Instagram%s" % (", refresh" if args.refresh else ""),
+                  "loaded (%d names, value hidden)" % str(cookie).count("=") if cookie
+                  else "not needed",
+                  extra=["output   %s" % os.path.abspath(args.out)])
+    try:
+        run_pipeline(defaults)
+    except AccountNotFound as e:
+        UI.fail("error: %s" % _account_error_msg(defaults["account"], str(e)))
+        return 3
     return 0
+
+def _account_error_msg(account, detail):
+    """One actionable line for `AccountNotFound`."""
+    reason = detail.strip() or "no such user"
+    return "account '%s' not found (%s)" % (account, reason[:200])
+
+
+def _make_ui(color="auto", plain=False, quiet=False, force_progress=False,
+             force_color=False):
+    """Build the UI object for this run.
+
+    stdout not a TTY (pipe/redirect/CI): the bar would only ever be truncated
+    ANSI soup, so `plain` is forced -- same events, one line each, ASCII only.
+    `--force-progress` overrides that for tests/tools that DO consume the CR
+    stream (the single-line bar is then emitted into the pipe verbatim).
+    (Writing the live bar to the console handle instead was tried and is a trap:
+    on Windows `open("CONOUT$")` hands back a handle that swallows the data.)
+
+    `--color` is NOT swallowed by the pipe guard: a consumer that handles ANSI
+    (`less -R`, CI log viewers) asks for it explicitly.
+    """
+    is_tty = bool(_console_tty) or force_progress
+    ui = ui_mod.UI(stream=sys.stdout, color=color,
+                   plain=plain or not is_tty,
+                   verbose=0 if quiet else 1, is_tty=is_tty)
+    if force_color and not (plain or quiet):
+        # `--color` is explicit: ui.color_enabled(..., "on") already honours
+        # --plain/--quiet/--no-color by having been passed "off" for those.
+        ui.color_on = ui_mod.color_enabled(sys.stdout, "on")
+    return ui
 
 if __name__ == "__main__":
     try:
@@ -1039,6 +1263,10 @@ if __name__ == "__main__":
     except StdinClosed:
         print("\nstdin closed -- nothing was run", file=sys.stderr)
         sys.exit(0)
+    except AccountNotFound as e:
+        # reached when the interactive flow re-raises instead of re-asking
+        print("error: %s" % _account_error_msg("?", str(e)), file=sys.stderr)
+        sys.exit(3)
     except Exception as e:
         msg = str(e)
         if "::" in msg:          # HTTP error bodies can carry a whole HTML page

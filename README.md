@@ -110,11 +110,87 @@ Any flag switches it back to the non-interactive path (fully backward compatible
 | `-i`, `--interactive` | off | Force the prompt flow |
 | `--from-cache` | off | Match the cached `.srt` files only — **no Instagram request at all** |
 | `--refresh` | off | Ignore the cache and re-download every subtitle |
+| `--feed N` | `3` | Inline match lines printed per kept archive, `0` = none |
+
+Terminal UI (see [Terminal UI](#terminal-ui)):
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--no-color` | off | Disable ANSI colour (same as `NO_COLOR=1` / `TERM=dumb`) |
+| `--color` | off | Force colour even when stdout is not a TTY |
+| `--quiet` | off | Print only the final results (implies `--plain`) |
+| `--plain` | off | No bars/spinners/cursor games: one line per event (logs, CI) |
+| `--force-progress` | off | Emit the single-line bar even into a pipe (tools reading the CR stream) |
 
 > **Why `--max-pages 0` matters.** A big account has thousands of posts
 > (~2399 for `tokomasdamaicantik`, not 240) and live archives are buried deep in
 > the timeline. The old default of `10` pages (240 posts) silently missed most
 > of them. The default is now "walk everything".
+
+---
+
+## Terminal UI
+
+`ui.py` (next to the scraper, imported as `ui`) owns every byte the CLI prints.
+Pure **stdlib** — `unicodedata`, `threading`, `os` — so Termux needs nothing new.
+Three renderings of the same events:
+
+| Mode | When | Looks like |
+|---|---|---|
+| **live** | stdout is a TTY | one-line progress bar + spinner, colour, box-drawn tables |
+| **plain** | `--plain`, `--quiet`, or stdout is a pipe/redirect | one line per event, no cursor tricks |
+| **quiet** | `--quiet` | only the final results |
+
+```text
+╭────────────────────────────────────────────────────────────────────────────╮
+│ ig-live-scraper · LIVE-ARCHIVE transcript search                           │
+├────────────────────────────────────────────────────────────────────────────┤
+│ account  tokomasdamaicantik                                                │
+│ keywords cincin, emas, ceguk                                               │
+│ source   cache only (...\testcache)                                        │
+│ cookie   loaded (6 names, value hidden)                                    │
+╰────────────────────────────────────────────────────────────────────────────╯
+
+[matching] 12 transcript(s)  keywords: cincin, emas, ceguk
+  ✓ DSwmDTNEQ3i: KEPT -- cincin(cincin)x55, emas(emas)x22, ceguk(cegukan)x1 | contexts=41
+    [03:43:30,545] DSwmDTNEQ3i  Memang kalau cegukan tambah gede gitu?  https://www.instagram.com/p/DSwmDTNEQ3i/
+```
+
+* **Progress bar** — one line, repainted with `\r` (never a newline):
+  percentage, `12/12`, elapsed and ETA. While enumerating pages the total is
+  unknown, so it runs as a *spinner* and flips to determinate as soon as the
+  video count is known. `--force-progress` emits it even into a pipe.
+* **Status/spinner** — the current step with the active item (`probing <code>…`,
+  `downloading subtitle…`, `matching <code>`).
+* **Colour + symbols** — green `✓` kept, red `✗` error, yellow `!` skipped, cyan
+  step headers. Auto-off when stdout is not a TTY, `NO_COLOR` is set
+  ([no-color.org](https://no-color.org)) or `TERM=dumb`; `--color` forces it on.
+* **Summary table** — box-drawn, padded by **display width**
+  (`unicodedata.east_asian_width` plus an emoji-range table), so CJK captions and
+  emoji stay aligned instead of drifting.
+* **Match feed** — hits print inline as they are found, with the SRT timestamp,
+  the post code and the URL (`--feed N`, default 3 per archive).
+* **Failures never destroy the display** — the live line is cleared, the error is
+  written on its own line, and the bar is repainted underneath.
+* **Interactive prompts** — numbered menus, visible `[default: ./out]`, inline
+  validation with a re-ask, a boxed review screen before the run, and a
+  "what next" screen with a copy-pasteable follow-up command.
+
+`--quiet` / `--plain` are what make the tool scriptable: a piped run carries no
+`\x1b[` escapes and no cursor games, so CI logs stay readable.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | run finished (matches found, or none — see the summary) |
+| `2` | no usable cookie, or the user aborted the prompt flow |
+| `3` | `--account` does not exist (Instagram answered `User lookup returned null`) |
+| `130` | interrupted with Ctrl-C |
+
+An unknown username is a **failure**: exit `3` with
+`error: account 'X' not found (...)`, never a silent "no keyword matched" run.
+In interactive mode the username is re-asked instead of aborting.
 
 ### Cache — search again without re-scraping
 
@@ -174,6 +250,9 @@ found, kept, skipped (no caption track), reels skipped and errors.
 
 * **Cookie missing** → prints exactly where a cookie came from (source only,
   never the value) or how to set one; exits **2**.
+* **Unknown account** → Instagram answers `User lookup returned null`; the run
+  exits **3** with `error: account 'X' not found (...)` instead of reporting an
+  empty, successful-looking run. Interactive mode re-asks for the username.
 * **`401`/`403`/`feedback_required`** → "cookie is dead or the account is
   rate-limited", with the refresh/wait advice. HTTP error bodies are truncated
   to one line instead of dumping the whole HTML page.
@@ -218,6 +297,7 @@ See `FINDINGS.md` for the reverse-engineering notes behind steps 3 and 4.
 | File | Role |
 |---|---|
 | `ig_live_scraper.py` | the scraper CLI + interactive mode + cache |
+| `ui.py` | stdlib terminal UI: colour, progress bar, spinner, tables, menus |
 | `keyword_match.py` | stdlib fuzzy matcher (sibling import, keep together) |
 | `seed_cache.py` | one-time helper: import old `out*/` `.srt` files into `cache/` |
 | `FINDINGS.md` | reverse-engineering notes |
