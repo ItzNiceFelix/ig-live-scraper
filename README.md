@@ -66,6 +66,12 @@ offered the chance to paste a cookie on the spot (and optionally save it to
 Get the cookie string from your browser's DevTools on instagram.com
 (Application → Cookies), keeping at least `sessionid`, `ds_user_id`, `csrftoken`.
 
+`X-CSRFToken` is taken from the `csrftoken` inside your cookie (override with
+the `IG_CSRFTOKEN` env var if you ever need a different one). This header is
+**required**: the GraphQL endpoint answers `403` with a "Page Not Found" HTML
+page when it is missing, even for a perfectly valid cookie. Measured on the same
+cookie: cookie + csrftoken → `200`, cookie without csrftoken → `403`.
+
 ---
 
 ## Run

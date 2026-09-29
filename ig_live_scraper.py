@@ -52,8 +52,8 @@ COOKIE_FILES = ("cookies.txt", os.path.join(os.path.dirname(os.path.abspath(__fi
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 WEB_APP_ID = "936619743392459"
-# CSRFTOKEN doubles as the web `csrftoken` cookie value; override with
-# IG_CSRFTOKEN or by passing it inside --cookie/IG_COOKIE/cookies.txt.
+# Optional explicit web `X-CSRFToken`. Leave empty: csrf_token() then derives it
+# from the `csrftoken` inside the resolved cookie, which is the normal case.
 CSRFTOKEN = os.environ.get("IG_CSRFTOKEN", "")
 
 MOBILE_UA = ("Instagram 269.0.0.18.75 Android (30/11; 320dpi; 720x1440; samsung; "
@@ -109,14 +109,38 @@ def _http(url, headers, data=None, timeout=40):
     raise RuntimeError("failed after %d tries: %s" % (MAX_RETRY, last))
 
 
+def _cookie_value(cookie, name):
+    """Pull one `name=value` out of a cookie string (e.g. the csrftoken)."""
+    if not cookie:
+        return None
+    for part in cookie.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name and v:
+            return v.strip('"')
+    return None
+
+def csrf_token(cookie=None):
+    """The web `X-CSRFToken` value.
+
+    Precedence: IG_CSRFTOKEN env var > the `csrftoken` inside the resolved
+    cookie. The GraphQL endpoint requires this header -- without it the server
+    answers 403 with a 'Page Not Found' HTML page even for a perfectly valid
+    cookie (verified: cookie+csrftoken 200, cookie-only 403).
+    """
+    return (os.environ.get("IG_CSRFTOKEN")
+            or CSRFTOKEN
+            or _cookie_value(cookie if cookie is not None else get_cookie(), "csrftoken")
+            or "")
+
 def web_headers(username):
+    cookie = get_cookie()
     return {
         "User-Agent": WEB_UA,
         "X-IG-App-ID": WEB_APP_ID,
-        "X-CSRFToken": CSRFTOKEN,
+        "X-CSRFToken": csrf_token(cookie),
         "Content-Type": "application/x-www-form-urlencoded",
         "Referer": "https://www.instagram.com/%s/" % username,
-        "Cookie": get_cookie(),
+        "Cookie": cookie,
     }
 
 
@@ -460,6 +484,7 @@ def resolve_cookie(allow_prompt=False):
     if cookie:
         # never echo the value itself, only where it came from
         print("cookie: loaded from %s (%d names)" % (source, cookie.count("=")))
+        _COOKIE = cookie          # so get_cookie()/web_headers/mobile_headers see it
         return cookie, source
     return None, None
 
