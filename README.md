@@ -302,6 +302,23 @@ See `FINDINGS.md` for the reverse-engineering notes behind steps 3 and 4.
 | `seed_cache.py` | one-time helper: import old `out*/` `.srt` files into `cache/` |
 | `FINDINGS.md` | reverse-engineering notes |
 
+### Dev tooling
+
+Not needed to run the scraper; they exist to prove the UI behaves.
+
+| File | Role |
+|---|---|
+| `ui_harness.py` | offline acceptance harness: ANSI hygiene, single-line progress, table alignment, exit codes, `--help` surface |
+| `tty_demo.py` | renders the UI with `is_tty=True` into a pipe, so the `\r` bar bytes can be measured deterministically |
+| `conpty_run.py` | runs a child under a real Windows pseudoconsole (ConPTY) to verify the live TTY path |
+| `ui_baseline.txt` | saved harness output (PASS=9, FAIL=0, SKIP=0) |
+
+```sh
+python ui_harness.py --color-keys cekuk --progress-extra=--force-progress --cache-dir ./cache
+python tty_demo.py > tty_demo.bin            # then count \r vs \n
+python conpty_run.py --cols 110 -- python ig_live_scraper.py --from-cache ...
+```
+
 ---
 
 ## Known limitations

@@ -391,15 +391,20 @@ def check_exit_codes(cfg):
 
     # ---- CASE 2: bad account is a *failure*, not a silent empty run.
     # `nonexistent_zzz_999` gets GraphQL "User lookup returned null" (one cheap
-    # round trip); the current build still exits 0 as if nothing was wrong.
+    # round trip); a build that ignores it exits 0 as if nothing was wrong.
     rc2, out2, err2 = run(cfg["bad_account"], timeout=180)
     case2 = rc2 != 0
-    lines.append("CASE-2 bad account               rc=%d (want non-zero) -> %s: "
-                 "an unknown username is reported as a normal empty run"
-                 % (rc2, "OK" if case2 else "a FAILURE"))
+    lines.append("CASE-2 bad account               rc=%d (want non-zero) -> %s"
+                 % (rc2, "OK: exits non-zero on an unknown username" if case2
+                    else "FAILURE: reported as a normal empty run"))
     body2 = strip_ansi((out2 + err2).decode("utf-8", "replace"))
     if "no live archive matched any keyword" in body2:
         lines.append("  printed: 'no live archive matched any keyword'")
+    if case2:
+        for ln in body2.splitlines():
+            if "not found" in ln.lower():
+                lines.append("  reported: %r" % ln.strip()[:120])
+                break
 
     # ---- CASE 3: an account name is REQUIRED for a scrape-shaped invocation.
     # Discriminator that needs zero network: ANY exit code other than the one
