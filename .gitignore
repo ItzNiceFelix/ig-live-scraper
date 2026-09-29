@@ -1,0 +1,24 @@
+# --- secrets: never commit ---
+cookies.txt
+*.cookie
+.env
+IG_COOKIE*
+
+# --- python ---
+__pycache__/
+*.pyc
+
+# --- scraped output / research dumps ---
+out/
+*_out/
+verify_out/
+smoke_out/
+*.srt
+*.mp4
+*.mpd
+*.html
+all_js.txt
+nodes_*.json
+sub_*.txt
+profile.html
+post_desktop.html
