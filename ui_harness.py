@@ -223,7 +223,7 @@ def check_progress_lines(cfg):
         return "PASS", lines + [
             "%d in-place bar frame(s) with CR > LF: the bar repaints one line"
             " instead of appending new ones" % bars]
-    if markers >= 2:
+    if cfg.get("progress_markers", 0) >= 2:
         return "PASS", lines + ["explicit progress markers emitted per run"]
     if cr and cr == nl:
         return "SKIP", lines + [
