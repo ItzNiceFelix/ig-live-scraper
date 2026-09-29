@@ -9,10 +9,17 @@ __pycache__/
 *.pyc
 
 # --- scraped output / research dumps ---
+# cache/ holds raw scraped transcripts: derived data, NEVER commit it
+cache/
 out/
+out_*/
 *_out/
+*_cli/
+cache_*/
 verify_out/
 smoke_out/
+nocachetest/
+*.local
 *.srt
 *.mp4
 *.mpd
