@@ -494,3 +494,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         sys.exit(130)
+    except Exception as e:
+        msg = str(e)
+        if "::" in msg:          # HTTP error bodies can carry a whole HTML page
+            msg = msg.split("::", 1)[0].strip() + " (server returned an error page)"
+        print("error: %s" % msg.strip()[:400], file=sys.stderr)
+        sys.exit(1)
