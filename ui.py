@@ -519,13 +519,13 @@ class UI(object):
                     return default
                 self.line(self.c("   cannot be empty -- try again", "yellow"))
                 continue
-            if secret:
-                return raw
             if validate:
                 ok, msg = validate(raw)
                 if not ok:
                     self.line(self.c("   %s -- try again" % msg, "yellow"))
                     continue
+            if secret:
+                return raw
             return raw
 
     def ask_yes(self, prompt, default=False):
@@ -564,8 +564,11 @@ class UI(object):
             return True, ""
         return float(self.ask(prompt, _fmt_num(default), check, hint))
 
-    def ask_secret(self, prompt="cookie (paste, then Enter)"):
-        return self.ask(prompt, secret=True)
+    def ask_secret(self, prompt="cookie (paste, then Enter)", validate=None):
+        """Secret prompt. `validate` (optional) is STRUCTURE-only by contract:
+        the caller must not verify a credential value here, only that what was
+        pasted parses at all. The rejected input is never echoed back."""
+        return self.ask(prompt, secret=True, validate=validate)
 
     def review(self, items, title="review"):
         """Boxed pre-flight screen. EVERY row is padded to one display width."""

@@ -33,6 +33,7 @@ Pipeline
 import argparse
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -49,6 +50,16 @@ COOKIE = ""   # keep empty; use --cookie, IG_COOKIE or cookies.txt (see above)
 COOKIE_FILES = ("cookies.txt", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                             "cookies.txt"))
 
+# The names a full Instagram browser cookie carries. ONLY `csrftoken` is ever
+# parsed by this script (csrf_token() below); the rest ride along verbatim in
+# the raw `Cookie` header, and the SERVER is what enforces them. This tuple
+# exists purely so the CLI can say WHICH name is missing instead of only how
+# many pairs arrived -- names and PRESENCE only, never a value.
+# `REQUIRED_COOKIE_NAMES` is the pair the GraphQL endpoint has been observed to
+# reject a request for: no `csrftoken` -> no X-CSRFToken -> 403 (see csrf_token).
+COOKIE_NAMES = ("sessionid", "csrftoken", "ds_user_id", "mid", "rur", "ig_did")
+REQUIRED_COOKIE_NAMES = ("sessionid", "csrftoken")
+
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 WEB_APP_ID = "936619743392459"
@@ -63,8 +74,10 @@ MOBILE_APP_ID = "1217981644879628"
 GQL_URL = "https://www.instagram.com/graphql/query"
 GQL_DOC_ID = "28570182382647478"
 POSTS_PER_PAGE = 24
-SLEEP_PAGE = 1.5      # polite delay between GraphQL pages
-SLEEP_ITEM = 1.2      # polite delay between media-info calls
+SLEEP_PAGE = 1.5      # fallback delay between GraphQL pages (see DELAY_MIN/MAX)
+SLEEP_ITEM = 1.2      # fallback delay between media-info calls (see DELAY_MIN/MAX)
+DELAY_MIN = 2.0       # default --delay-min: the probe pace that avoids throttling
+DELAY_MAX = 5.0       # default --delay-max
 MAX_RETRY = 3
 
 # keyword_match.py lives next to this script
@@ -133,6 +146,44 @@ def _cookie_value(cookie, name):
             return v.strip('"')
     return None
 
+def cookie_report(cookie):
+    """[(name, present)] for every name in COOKIE_NAMES -- NEVER a value.
+
+    A name whose value is an empty string counts as absent (that is how a
+    hand-edited `rur=` line reads). Names outside COOKIE_NAMES are ignored here;
+    they still travel in the raw header, they are just not part of the report.
+    """
+    return [(name, _cookie_value(cookie, name) is not None) for name in COOKIE_NAMES]
+
+def cookie_summary(cookie):
+    """One-line, name-only verdict: which names arrived and which are missing.
+
+    Never returns any part of a value -- only names, presence and the pair
+    count, which is all a human needs to spot the `csrftoken` they forgot.
+    """
+    report = cookie_report(cookie)
+    have = [n for n, ok in report if ok]
+    missing = [n for n, ok in report if not ok]
+    text = "%d/%d names (%s)" % (len(have), len(COOKIE_NAMES), ", ".join(have) or "none")
+    if missing:
+        text += " -- MISSING: %s" % ", ".join(missing)
+    return text
+
+def cookie_warnings(cookie):
+    """Name-only warnings for a cookie that cannot work; [] when it looks usable.
+
+    `sessionid` and `csrftoken` are the two the server enforces (only the
+    latter is parsed here -- see COOKIE_NAMES). Reporting them BEFORE the first
+    request turns a mystery `403` into a one-line fix.
+    """
+    report = dict(cookie_report(cookie))
+    missing = [n for n in REQUIRED_COOKIE_NAMES if not report.get(n)]
+    if not missing:
+        return []
+    return ["cookie: MISSING %s -- Instagram will answer 403; an absent"
+            " csrftoken also leaves X-CSRFToken empty."
+            % ", ".join(missing)]
+
 def csrf_token(cookie=None):
     """The web `X-CSRFToken` value.
 
@@ -186,7 +237,7 @@ def load_cookie_from_file(path):
         return None
     pairs, seen = [], set()
     netscape = False
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -197,6 +248,14 @@ def load_cookie_from_file(path):
             if "instagram.com" not in domain:
                 continue
         elif netscape:
+            # once ONE 7-field line has been seen the file is Netscape, so a
+            # short line is a hand-edit (spaces instead of tabs is the common
+            # one) and is dropped below. Say so by LINE NUMBER: silently losing
+            # a cookie row is how a "loaded" cookie turns into a 403.
+            UI.warn("%s:%d: not a Netscape row (found %d tab-separated field(s),"
+                    " need 7) -- line SKIPPED; a Netscape row is"
+                    " `domain\\tflag\\tpath\\tsecure\\texpiry\\tname\\tvalue`"
+                    % (path, lineno, len(fields)))
             continue
         else:                                   # raw one-line format
             fields = _COOKIE_PAIR.findall(line)
@@ -316,7 +375,7 @@ def page_duration(node):
     return days * 86400 + hours * 3600 + mins * 60 + secs
 
 
-def enumerate_posts(username, max_pages, on_page=None):
+def enumerate_posts(username, max_pages, on_page=None, page_pace=(0.0, 0.0)):
     """Yield every post node, walking the cursor until has_next_page is false.
 
     `max_pages` <= 0 means UNBOUNDED: walk all pages (that is the default now,
@@ -327,6 +386,8 @@ def enumerate_posts(username, max_pages, on_page=None):
     `on_page(page, fresh_count, running_total, has_next)` drives the UI spinner:
     the total number of pages is unknown while walking, so the caller stays in
     its indeterminate phase.
+
+    `page_pace` is the (min, max) delay between pages; `(0, 0)` never sleeps.
     """
     after = None
     seen = set()
@@ -364,7 +425,7 @@ def enumerate_posts(username, max_pages, on_page=None):
         if not cursor or cursor == after:
             break
         after = cursor
-        time.sleep(SLEEP_PAGE)
+        pace(*page_pace)
 
 
 # ---------------------------------------------------------------------------
@@ -383,14 +444,20 @@ def locale_header(locale):
     return "%s,%s;q=0.9" % (lang, lang.split("-")[0])
 
 
-def resolve_subtitle(item, pk):
-    """Return (srt_url, locale). Two-pass: read locale, then re-request with it."""
+def resolve_subtitle(item, pk, lo=0.0, hi=0.0):
+    """Return (srt_url, locale). Two-pass: read locale, then re-request with it.
+
+    `lo`/`hi` are the probe delay budget; passing the cfg dict is accepted so
+    callers can hand over the run config unchanged.
+    """
+    if isinstance(lo, dict):
+        lo, hi = resolve_delay(lo)
     locale = item.get("video_subtitles_locale")
     if not locale:
         return None, None
     uri = item.get("video_subtitles_uri")
     if not uri:
-        time.sleep(SLEEP_ITEM)
+        pace(lo / 2.0, hi / 2.0)
         item = media_info(pk, locale_header(locale))
         uri = (item or {}).get("video_subtitles_uri")
     return uri, locale
@@ -455,6 +522,130 @@ def strip_srt(raw):
 
 def download_srt(url):
     return _http(url, {"User-Agent": WEB_UA}, timeout=120)
+
+# ---------------------------------------------------------------------------
+# THROTTLE detection + pacing + probe/resume markers
+# ---------------------------------------------------------------------------
+def is_throttle_error(e):
+    """True when `e` is Instagram refusing to serve mobile media-info at all.
+
+    `feedback_required` ("Coba Lagi Nanti" / `is_spam:true`) and a bare 429 are
+    the account/session throttle: retrying the NEXT video is what turns a soft
+    limit into a long one, so the probe loop stops on the first one.  Same
+    message shape `describe_http_error()` classifies -- its wording is not
+    touched here.
+    """
+    low = str(e).lower()
+    if "http 429" in low:
+        return True
+    return "feedback_required" in low or ('"is_spam"' in low and "400" in low)
+
+def resolve_delay(cfg):
+    """(min, max) probe delay in seconds; `(0, 0)` disables sleeping entirely."""
+    lo = cfg.get("delay_min")
+    hi = cfg.get("delay_max")
+    lo = SLEEP_ITEM if lo is None else float(lo)
+    hi = SLEEP_ITEM if hi is None else float(hi)
+    if lo > hi:
+        lo, hi = hi, lo
+    return max(0.0, lo), max(0.0, hi)
+
+def pace(lo, hi):
+    """Sleep `random.uniform(lo, hi)`; a (0, 0) budget never sleeps at all."""
+    if lo <= 0 and hi <= 0:
+        return 0.0
+    wait = random.uniform(lo, hi)
+    time.sleep(wait)
+    return wait
+
+def probe_path(cache_dir, code):
+    """Negative-cache file: the probe VERDICT for `code` (never the .srt)."""
+    return os.path.join(cache_dir, "%s.probe.json" % code)
+
+def neg_lookup(cache_dir, code):
+    """Cached probe verdict for `code`, or None when it was never probed."""
+    path = probe_path(cache_dir, code)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            meta = json.load(fh) or {}
+    except (OSError, ValueError):
+        return None
+    return meta if meta.get("verdict") else None
+
+def neg_save(cache_dir, code, item, verdict, pk=None, duration=None):
+    """Persist one probe verdict so a later run never re-probes the same pk.
+
+    Records the live gate, the locale (absence = no caption track), the
+    duration and the final verdict (`reel-short` / `normal-reel` /
+    `live-nocaption` / `kept-with-transcript`).
+    """
+    item = item or {}
+    meta = {
+        "code": code,
+        "pk": str(pk or item.get("pk") or item.get("id") or ""),
+        "verdict": verdict,
+        "is_post_live_clips_media": bool(item.get("is_post_live_clips_media")),
+        "video_subtitles_locale": item.get("video_subtitles_locale"),
+        "duration": round(duration, 3) if duration else None,
+        "verdict_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(probe_path(cache_dir, code), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, indent=2)
+    except OSError as e:
+        UI.warn("%s: WARN could not write probe cache: %s" % (code, e))
+    return meta
+
+def progress_path(cache_dir, account):
+    """Resume checkpoint for one account's walk."""
+    return os.path.join(cache_dir, "%s.progress.json" % account)
+
+def progress_load(cache_dir, account):
+    """Checkpoint dict for `account`, or None when there is no usable one."""
+    path = progress_path(cache_dir, account)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh) or {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("stats"), dict):
+        return None
+    return data
+
+def progress_save(cache_dir, account, cursor, done_index, last_index, stats,
+                  synth_posts=0):
+    """Checkpoint the walk: page cursor, last completed video index, counters."""
+    data = {
+        "account": account,
+        "pages_walked": cursor.get("pages", 0),
+        "walked_all": bool(cursor.get("walked_all")),
+        "max_pages": cursor.get("max_pages"),
+        "posts": len(cursor.get("posts") or []),
+        "videos": cursor.get("videos", 0),
+        "synth_posts": synth_posts,
+        "done_index": done_index,
+        "last_index": last_index,
+        "stats": {k: v for k, v in stats.items() if isinstance(v, (int, float))},
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(progress_path(cache_dir, account), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+    except OSError as e:
+        UI.warn("WARN could not write resume checkpoint: %s" % e)
+    return data
+
+def progress_clear(cache_dir, account):
+    try:
+        os.remove(progress_path(cache_dir, account))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -549,8 +740,10 @@ def resolve_cookie(allow_prompt=False):
                 source = "%s (cookie file)" % os.path.abspath(path)
                 break
     if cookie:
-        # never echo the value itself, only where it came from
-        UI.ok("cookie: loaded from %s (%d names)" % (source, cookie.count("=")))
+        # never echo the value itself, only where it came from and WHICH names arrived
+        UI.ok("cookie: loaded from %s -- %s" % (source, cookie_summary(cookie)))
+        for warning in cookie_warnings(cookie):
+            UI.warn(warning)
         _COOKIE = cookie          # so get_cookie()/web_headers/mobile_headers see it
         return cookie, source
     return None, None
@@ -560,12 +753,18 @@ def cookie_help():
         "cookie: NONE found.",
         "  Provide one of these (a sessionid is a full-account credential,"
         " never commit it):",
-        "    * --cookie \"sessionid=...; ds_user_id=...; csrftoken=...\"",
+        "    * --cookie \"sessionid=...; csrftoken=...; ds_user_id=...;"
+        " mid=...; rur=...; ig_did=...\"",
         "    * set the IG_COOKIE environment variable",
         "    * create cookies.txt next to this script (Netscape/yt-dlp format,"
         " or one raw cookie line)",
         "  Grab the values from your browser's DevTools on instagram.com"
         " (Application -> Cookies).",
+        "  Instagram's file has 6 names: %s." % ", ".join(COOKIE_NAMES),
+        "  The server enforces %s; the other four ride along." % ", ".join(REQUIRED_COOKIE_NAMES),
+        "  Copying a value by hand? In a yt-dlp / Netscape file a value may be"
+        " wrapped in double quotes and contain \\054 escapes -- copy it WHOLE,"
+        " quotes and backslashes included, or the session breaks.",
     ):
         print(text, file=sys.stderr)
 
@@ -613,19 +812,27 @@ def cache_load(cache_dir):
                 raw = fh.read()
         except OSError:
             continue
-        meta = {}
-        mpath = os.path.join(cache_dir, "%s.json" % code)
-        if os.path.isfile(mpath):
-            try:
-                with open(mpath, "r", encoding="utf-8", errors="replace") as fh:
-                    meta = json.load(fh) or {}
-            except (OSError, ValueError):
-                meta = {}
+        meta = cache_meta(cache_dir, code)
         meta.setdefault("code", code)
         meta.setdefault("url", "https://www.instagram.com/p/%s/" % code)
         meta["path"] = srt
         out.append({"code": code, "srt": raw, "meta": meta})
     return out
+
+def cache_meta(cache_dir, code):
+    """Sidecar meta for one cached transcript; {} when absent or malformed.
+
+    The `.srt` alone is a valid cache entry (the metadata is optional), so a
+    missing or unreadable sidecar must NEVER drop the entry.
+    """
+    mpath = os.path.join(cache_dir, "%s.json" % code)
+    if not os.path.isfile(mpath):
+        return {}
+    try:
+        with open(mpath, "r", encoding="utf-8", errors="replace") as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
 
 def prep_cues(raw):
     """(cues, text) for one .srt — parsed once, shared by all keywords."""
@@ -638,8 +845,13 @@ def describe_http_error(e):
     head = msg.split("::", 1)[0].strip()
     low = (head + " " + body).lower()
     if "feedback_required" in low:
-        return "%s [feedback_required: cookie is dead or the account is rate-limited" \
-               " -- refresh the cookie from the browser, or wait a few hours]" % head
+        # Instagram's "Coba Lagi Nanti" / "Try Again Later" spam throttle. The
+        # session is usually still VALID (web endpoints keep answering 200),
+        # it is the mobile media-info endpoint that is limited -- so name the
+        # throttle first and cookie death only as the fallback.
+        return "%s [feedback_required: Instagram-side throttling/rate limit" \
+               " (\"Coba Lagi Nanti\") -- wait a few hours, space the runs out;" \
+               " only if it persists is the cookie dead]" % head
     if "http 429" in low:
         return "%s [rate limited: wait, then lower --max-pages / space runs out]" % head
     if "http 401" in low or "http 403" in low:
@@ -670,10 +882,40 @@ def run_pipeline(cfg):
     started = time.time()
     stats = {"posts": 0, "videos": 0, "inspected": 0, "live": 0, "kept": 0,
              "reel_skipped": 0, "short_skipped": 0, "no_caption_track": 0,
-             "errors": 0, "cache_hits": 0, "cache_size": 0,
-             "transcripts": 0, "matches": 0, "feed_lines": 0}
+             "cached_skip": 0, "errors": 0, "cache_hits": 0, "cache_size": 0,
+             "transcripts": 0, "matches": 0, "feed_lines": 0,
+             "throttled": False, "throttle_at": 0}
     rows, work = [], []   # rows: kept table; work: (src, raw, item, dur, locale, caption)
     feed = cfg.get("feed", 3)      # inline hits printed per kept archive
+    probe_lo, probe_hi = resolve_delay(cfg)
+    page_lo, page_hi = probe_lo / 2.0, probe_hi
+    # resume checkpoint: same account + same page cap, and not a forced restart
+    resume = None
+    if cfg.get("resume", True) and not cfg["from_cache"]:
+        chk = progress_load(cache_dir, cfg["account"])
+        if chk and (chk.get("max_pages") == cfg["max_pages"]
+                    or chk.get("walked_all")):
+            if 0 <= chk.get("done_index", -1) < chk.get("videos", 0):
+                resume = chk
+                # only the WALK counters carry over: the checkpoint's kept/
+                # matches/cache_* describe the interrupted run, and restoring
+                # them would overwrite this run's own (a stale cache_hits also
+                # corrupts the `judged` blocked-check below)
+                for key in ("inspected", "live", "reel_skipped", "short_skipped",
+                            "no_caption_track", "cached_skip", "errors",
+                            "throttled", "throttle_at"):
+                    value = chk["stats"].get(key)
+                    if isinstance(value, (int, float)):
+                        stats[key] = value
+                UI.ok("RESUMING %s: %d/%d video(s) already done -- continuing from"
+                      " video %d (checkpoint %s)"
+                      % (cfg["account"], chk["done_index"], chk["videos"],
+                         chk["done_index"] + 1, chk.get("updated_at")))
+            elif chk.get("walked_all"):
+                UI.ok("RESUMING %s: the previous walk finished but was cut short --"
+                      " re-walking it to rebuild the video list; every probe is a"
+                      " cache hit and no media-info request is made" % cfg["account"])
+                cfg["max_pages"] = 0
 
     UI.step("[cache] %s" % os.path.abspath(cache_dir),
             "%d transcript file(s) on disk" % _count_srts(cache_dir))
@@ -687,12 +929,15 @@ def run_pipeline(cfg):
             work.append((meta, ent["srt"], None, meta.get("duration_seconds"),
                          meta.get("locale"), meta.get("caption") or ""))
     else:
+        cursor = {"pages": 0, "walked_all": False, "max_pages": cfg["max_pages"],
+                  "posts": [], "videos": 0}
         UI.step("[1/6] enumerating %s" % cfg["account"],
                 "max-pages=%s" % (cfg["max_pages"] or "ALL"))
 
         def on_page(page, fresh, total, has_next):
             """Indeterminate phase: page count is unknown until has_next is false."""
             stats["posts"] = total
+            cursor["pages"] = page
             UI.debug("page %d: %d post(s), running total %d, has_next=%s"
                      % (page, fresh, total, has_next))
             UI.tick("walking page %d\u2026 posts: %d" % (page + 1, total), 1, 0)
@@ -701,7 +946,8 @@ def run_pipeline(cfg):
 
         def count_videos():
             """Tee the generator so the post count is known once enumeration ends."""
-            for node in enumerate_posts(cfg["account"], cfg["max_pages"], on_page):
+            for node in enumerate_posts(cfg["account"], cfg["max_pages"], on_page,
+                                        (page_lo, page_hi)):
                 if node.get("media_type") == 2:
                     video_count[0] += 1
                 yield node
@@ -722,10 +968,18 @@ def run_pipeline(cfg):
         UI.ok("enumerated %d post(s), %d video post(s)" % (len(posts), video_count[0]))
         videos = [p for p in posts if p.get("media_type") == 2]
         stats["posts"], stats["videos"] = len(posts), len(videos)
+        cursor["posts"] = [p.get("code") for p in posts]
+        cursor["videos"] = len(videos)
+        # `has_next_page` false, or the page cap was reached with pages left over
+        cursor["walked_all"] = (video_count[0] >= 0 and len(posts) > 0
+                                and (cfg["max_pages"] <= 0
+                                     or cursor["pages"] < cfg["max_pages"]))
 
         UI.step("[2-6/6] probing %d video post(s)" % len(videos),
-                "cache=%s%s" % (os.path.abspath(cache_dir),
-                                ", refresh=on" if cfg["refresh"] else ""))
+                "cache=%s%s%s" % (os.path.abspath(cache_dir),
+                                  ", refresh=on" if cfg["refresh"] else "",
+                                  ", delay=%.1f-%.1fs" % (probe_lo, probe_hi)
+                                  if (probe_lo or probe_hi) else ", delay=off"))
         # the raw .srt is cached for EVERY live archive, matched or not, so a
         # later --from-cache run with new keywords needs no network at all
         #
@@ -733,7 +987,43 @@ def run_pipeline(cfg):
         # the bar DETERMINATE from here on: done = inspected, total = videos.
         # The total is fixed while we walk `videos`, so the bar never rewinds.
         UI.tick("probing", 0, len(videos), force=True)
-        for node in videos:
+        # a checkpoint can legitimately point PAST this run's enumeration (the
+        # walk was capped, or the account shrank since): the resume window then
+        # covers only what was re-enumerated, and must never index out of range.
+        skip_index = min(resume["done_index"], len(videos)) if resume else 0
+        if skip_index:
+            UI.ok("resume: skipping the first %d video(s), continuing at %s"
+                  % (skip_index, videos[skip_index]["code"]
+                     if skip_index < len(videos) else "the end of this walk"))
+        if resume and skip_index >= len(videos):
+            UI.warn("WARN resume checkpoint is at video %d but this run enumerated"
+                    " only %d -- nothing left to probe. Use the same --max-pages as"
+                    " the original walk, or --no-resume for a fresh walk."
+                    % (resume["done_index"] + 1, len(videos)))
+        for index, node in enumerate(videos):
+            if index < skip_index:
+                # the checkpoint says this video was already judged, but a warm
+                # cache may still hold its transcript: skipping it outright would
+                # drop a match the cold run found.  Serving it costs no request,
+                # so a resumed run matches exactly what the cache contains.
+                if not cfg["refresh"]:
+                    cached = cache_path(cache_dir, node["code"])
+                    if os.path.isfile(cached):
+                        try:
+                            with open(cached, "rb") as fh:
+                                raw = fh.read()
+                        except OSError:
+                            raw = None
+                        if raw is not None:
+                            stats["cache_hits"] += 1
+                            meta = cache_meta(cache_dir, node["code"])
+                            work.append((node, raw, None,
+                                         meta.get("duration_seconds")
+                                         or page_duration(node),
+                                         meta.get("locale"),
+                                         meta.get("caption")
+                                         or ((node.get("caption") or {}).get("text") or "")))
+                continue
             if cfg["limit_videos"] and stats["inspected"] >= cfg["limit_videos"]:
                 UI.skip("limit-videos reached (%d), stopping" % cfg["limit_videos"])
                 break
@@ -741,12 +1031,6 @@ def run_pipeline(cfg):
             code, pk = node["code"], str(node.get("pk"))
             mpd_dur = page_duration(node)
             UI.tick("probing %s" % code, 1, len(videos))
-
-            if mpd_dur is not None and mpd_dur < cfg["min_duration_sec"]:
-                stats["short_skipped"] += 1
-                UI.skip("%s: SKIP reel (dash duration %.1fs < %.0fs)"
-                        % (code, mpd_dur, cfg["min_duration_sec"]))
-                continue
 
             cached = None if cfg["refresh"] else cache_path(cache_dir, code)
             if cached and os.path.isfile(cached):
@@ -759,24 +1043,51 @@ def run_pipeline(cfg):
                     UI.fail("%s: ERROR cache read: %s" % (code, describe_http_error(e)))
                     stats["errors"] += 1
                     continue
-                mpath = os.path.join(cache_dir, "%s.json" % code)
-                meta = {}
-                if os.path.isfile(mpath):
-                    try:
-                        with open(mpath, "r", encoding="utf-8", errors="replace") as fh:
-                            meta = json.load(fh) or {}
-                    except (OSError, ValueError):
-                        meta = {}
+                meta = cache_meta(cache_dir, code)
                 work.append((node, raw, None, meta.get("duration_seconds") or mpd_dur,
                              meta.get("locale"),
                              meta.get("caption")
                              or ((node.get("caption") or {}).get("text") or "")))
                 continue
 
-            time.sleep(SLEEP_ITEM)
+            # negative cache: a pk already judged "no caption track" / "reel" is
+            # never probed twice -- the throttle is per-REQUEST, so the only way
+            # to survive a long walk is to not repeat probes that end in a skip
+            neg = None if cfg["refresh"] else neg_lookup(cache_dir, code)
+            if neg:
+                stats["cached_skip"] += 1
+                verdict = neg.get("verdict")
+                if verdict == "normal-reel":
+                    stats["reel_skipped"] += 1
+                elif verdict == "reel-short":
+                    stats["short_skipped"] += 1
+                else:
+                    stats["no_caption_track"] += 1
+                UI.skip("%s: SKIP cached (%s, probed %s) -- no probe sent"
+                        % (code, verdict, neg.get("verdict_at") or "earlier"))
+                continue
+
+            # The cheap DASH duration pre-filter (manifest only, no request) runs
+            # AFTER the probe cache so a `reel-short` verdict is honoured without
+            # a probe; when there is NO cached verdict the outcome is identical
+            # to filtering first -- a short video is still short-skipped here.
+            if mpd_dur is not None and mpd_dur < cfg["min_duration_sec"]:
+                stats["short_skipped"] += 1
+                neg_save(cache_dir, code, {"pk": pk}, "reel-short", pk, mpd_dur)
+                UI.skip("%s: SKIP reel (dash duration %.1fs < %.0fs)"
+                        % (code, mpd_dur, cfg["min_duration_sec"]))
+                continue
+
+            pace(probe_lo, probe_hi)
             try:
                 item = media_info(pk)
             except Exception as e:
+                if is_throttle_error(e):
+                    stats["errors"] += 1
+                    stats["throttled"] = True
+                    stats["throttle_at"] = stats["inspected"]
+                    UI.fail("%s: ERROR media-info: %s" % (code, describe_http_error(e)))
+                    break
                 stats["errors"] += 1
                 UI.fail("%s: ERROR media-info: %s" % (code, describe_http_error(e)))
                 continue
@@ -787,45 +1098,66 @@ def run_pipeline(cfg):
 
             if not item.get("is_post_live_clips_media"):
                 stats["reel_skipped"] += 1
+                neg_save(cache_dir, code, item, "normal-reel", pk,
+                         item.get("video_duration") or mpd_dur)
                 UI.skip("%s: SKIP normal reel (is_post_live_clips_media=false, %.1fs)"
                         % (code, item.get("video_duration") or mpd_dur or 0.0))
-                continue
+            else:
+                stats["live"] += 1
+                try:
+                    uri, locale = resolve_subtitle(item, pk, probe_lo, probe_hi)
+                except Exception as e:
+                    if is_throttle_error(e):
+                        stats["errors"] += 1
+                        stats["throttled"] = True
+                        stats["throttle_at"] = stats["inspected"]
+                        UI.fail("%s: ERROR subtitle lookup: %s"
+                                % (code, describe_http_error(e)))
+                        break
+                    stats["errors"] += 1
+                    UI.fail("%s: ERROR subtitle lookup: %s"
+                            % (code, describe_http_error(e)))
+                    continue
+                if not locale:
+                    stats["no_caption_track"] += 1
+                    neg_save(cache_dir, code, item, "live-nocaption", pk,
+                             item.get("video_duration") or mpd_dur)
+                    UI.skip("%s: SKIP live archive, no video_subtitles_locale"
+                            " (no caption track)" % code)
+                elif not uri:
+                    stats["no_caption_track"] += 1
+                    neg_save(cache_dir, code, item, "live-nocaption", pk,
+                             item.get("video_duration") or mpd_dur)
+                    UI.skip("%s: SKIP live archive, locale=%s but no subtitle track"
+                            % (code, locale))
+                else:
+                    duration = item.get("video_duration") or mpd_dur or 0.0
+                    UI.ok("%s: LIVE, locale=%s, uri found, duration=%.1fs"
+                          % (code, locale, duration))
+                    try:
+                        UI.tick("downloading subtitle %s" % code, 0)
+                        raw = download_srt(uri)
+                    except Exception as e:
+                        stats["errors"] += 1
+                        UI.fail("%s: ERROR srt download: %s"
+                                % (code, describe_http_error(e)))
+                        continue
+                    caption = (node.get("caption") or {}).get("text") or ""
+                    try:
+                        cache_save(cache_dir, code, raw, node, item, duration,
+                                   locale, caption)
+                    except OSError as e:
+                        UI.warn("%s: WARN could not write cache: %s" % (code, e))
+                    neg_save(cache_dir, code, item, "kept-with-transcript", pk, duration)
+                    work.append((node, raw, item, duration, locale, caption))
 
-            stats["live"] += 1
-            try:
-                uri, locale = resolve_subtitle(item, pk)
-            except Exception as e:
-                stats["errors"] += 1
-                UI.fail("%s: ERROR subtitle lookup: %s" % (code, describe_http_error(e)))
-                continue
-            if not locale:
-                stats["no_caption_track"] += 1
-                UI.skip("%s: SKIP live archive, no video_subtitles_locale (no caption track)"
-                        % code)
-                continue
-            if not uri:
-                stats["no_caption_track"] += 1
-                UI.skip("%s: SKIP live archive, locale=%s but no subtitle track"
-                        % (code, locale))
-                continue
-
-            duration = item.get("video_duration") or mpd_dur or 0.0
-            UI.ok("%s: LIVE, locale=%s, uri found, duration=%.1fs"
-                  % (code, locale, duration))
-
-            try:
-                UI.tick("downloading subtitle %s" % code, 0)
-                raw = download_srt(uri)
-            except Exception as e:
-                stats["errors"] += 1
-                UI.fail("%s: ERROR srt download: %s" % (code, describe_http_error(e)))
-                continue
-            caption = (node.get("caption") or {}).get("text") or ""
-            try:
-                cache_save(cache_dir, code, raw, node, item, duration, locale, caption)
-            except OSError as e:
-                UI.warn("%s: WARN could not write cache: %s" % (code, e))
-            work.append((node, raw, item, duration, locale, caption))
+            # checkpoint the walk every 50 videos so an interrupted (or
+            # throttled) run continues here instead of from video 1
+            if stats["inspected"] % 50 == 0:
+                progress_save(cache_dir, cfg["account"], cursor, index + 1, index,
+                              stats)
+                UI.info("[resume] %d/%d done (at %s) -- re-run to continue here"
+                        % (stats["inspected"], len(videos), code))
 
     total = len(work)
     stats["transcripts"] = total
@@ -854,6 +1186,8 @@ def run_pipeline(cfg):
                     cache_save(cache_dir, code, raw, src, item, duration, locale, caption)
                 except OSError as e:
                     UI.warn("%s: WARN could not write cache: %s" % (code, e))
+                neg_save(cache_dir, code, item, "kept-with-transcript",
+                         src.get("pk") if isinstance(src, dict) else None, duration)
             continue
         try:
             payload = write_result(outdir, src, item, raw, cues, matches, duration)
@@ -902,14 +1236,78 @@ def run_pipeline(cfg):
           % (stats["inspected"], stats["live"], stats["kept"]), 13)
     UI.kv("keywords", "%d hit(s) across %d transcript(s)"
           % (stats["matches"], stats["kept"]), 13)
-    UI.kv("skipped", "reel=%d short=%d no_caption=%d"
-          % (stats["reel_skipped"], stats["short_skipped"], stats["no_caption_track"]),
+    UI.kv("skipped", "reel=%d short=%d no_caption=%d cached=%d"
+          % (stats["reel_skipped"], stats["short_skipped"],
+             stats["no_caption_track"], stats["cached_skip"]),
           13, value_style="yellow" if (stats["reel_skipped"] + stats["short_skipped"]
                                        + stats["no_caption_track"]) else None)
     UI.kv("errors", str(stats["errors"]), 13,
           value_style="red" if stats["errors"] else None)
-    UI.kv("cache", "hits=%d size=%d" % (stats["cache_hits"], stats["cache_size"]), 13)
+    # a throttle is NOT the same failure as "every probe errored": it stops a
+    # walk that was otherwise succeeding, so it gets its own line and its own
+    # actionable message (re-run resumes at the same video).
+    if not cfg["from_cache"]:
+        UI.kv("throttle", "yes at video %d/%d" % (stats["throttle_at"], stats["videos"])
+              if stats["throttled"] else "no", 13,
+              value_style="red" if stats["throttled"] else None)
+    # `skipped cached=` above counts PROBE-cache hits (a verdict served from
+    # `*.probe.json` with no media-info request); the transcript queue has its
+    # own hit count, so both numbers are labelled here instead of printing the
+    # transcript-only pair as if it described the whole cache.
+    UI.kv("cache", "probe hits=%d | transcript hits=%d | transcripts=%d"
+          % (stats["cached_skip"], stats["cache_hits"], stats["transcripts"]), 13)
     UI.kv("elapsed", "%s -> %s" % (ui_mod.human_dur(elapsed), os.path.abspath(outdir)), 13)
+
+    if stats["throttled"] and not cfg["from_cache"]:
+        left = max(0, stats["videos"] - stats["inspected"])
+        mids = (probe_lo + probe_hi) / 2.0 if (probe_lo or probe_hi) else 0.0
+        UI.line()
+        UI.fail("THROTTLE: Instagram refused the mobile media-info endpoint"
+                " (feedback_required) at video %d/%d -- the walk STOPPED there"
+                " instead of retry-hammering the rest."
+                % (stats["throttle_at"], stats["videos"]))
+        UI.info("  everything already downloaded is kept; %d video(s) were not"
+                " inspected." % left)
+        if mids:
+            UI.info("  wait several hours (the cookie is alive; only this endpoint"
+                    " is limited), then re-run: at --delay-min %.1f/--delay-max %.1f"
+                    " the %d remaining probe(s) cost ~%s, and the cached probes"
+                    " are free."
+                    % (probe_lo, probe_hi, left,
+                       ui_mod.human_dur(left * mids) if left else "0s"))
+        else:
+            UI.info("  wait several hours, then re-run with a real --delay-min/"
+                    "--delay-max (pacing is currently OFF: --delay-min 0"
+                    " --delay-max 0).")
+        if not cfg["refresh"]:
+            progress_save(cache_dir, cfg["account"], cursor,
+                          min(stats["inspected"], stats["videos"]) - 1,
+                          min(stats["inspected"], stats["videos"]) - 1, stats)
+            UI.info("  resume point saved: re-running the same command continues"
+                    " at video %d (--no-resume forces a fresh start)."
+                    % max(1, stats["inspected"]))
+
+    if not cfg["from_cache"] and not stats["throttled"] and not rows:
+        # the walk finished; nothing left to resume
+        progress_clear(cache_dir, cfg["account"])
+
+    # Every video that could have been judged failed: the ones that were not
+    # skipped on the cheap DASH pre-filter (those never reach the network, so
+    # they belong on neither side of the comparison) ALL errored.  Nothing was
+    # actually inspected, so this is a failed run, NOT a clean "no keyword
+    # matched".  `main()` keys the non-zero exit off `stats["blocked"]`.
+    judged = (stats["inspected"] - stats["short_skipped"] - stats["cache_hits"]
+              - stats["cached_skip"])
+    if rows or not stats["errors"] or judged != stats["errors"]:
+        stats["blocked"] = False
+    else:
+        stats["blocked"] = True
+        UI.line()
+        UI.fail("BLOCKED: all %d inspected video(s) failed -- see the error lines above;"
+                " no transcript was downloaded, so 'no match' is NOT a result."
+                % stats["errors"])
+    # a stopped walk is never a completed walk (see the README exit table)
+    stats["incomplete"] = bool(stats["throttled"])
     return stats
 
 
@@ -1006,23 +1404,232 @@ def _ask_cookie(allow_prompt):
     cookie_help()
     if not allow_prompt or not ask_yes("Paste a cookie string now?", default=False):
         return None
+    return _paste_cookie(None)
+
+def _cookie_row(cookie):
+    """One review row describing the cookie WITHOUT its value."""
+    if not cookie:
+        return "(not needed)"
+    report = cookie_report(cookie)
+    missing = [n for n, ok in report if not ok]
+    if not missing:
+        return UI.c("%d/%d names, value never shown"
+                    % (len(COOKIE_NAMES), len(COOKIE_NAMES)), "green")
+    return UI.c("%d/%d names -- missing %s"
+                % (len(report) - len(missing), len(COOKIE_NAMES), ", ".join(missing)),
+                "yellow")
+
+def _pacing_label(lo, hi):
+    """'3.0-8.0s between probes' / 'off (no delay)' -- never a bare number pair."""
+    if not (lo or hi):
+        return "off (no delay -- expect feedback_required on a long walk)"
+    return "%s-%ss between probes" % (_fmt_num(lo), _fmt_num(hi))
+
+def _resume_label(cache_dir, account, resume, max_pages):
+    """Resume state, read from the checkpoint WS-A already writes.
+
+    Read-only: `progress_load` (:546) is the same loader `run_pipeline` uses, so
+    the screen can never disagree with what the walk will actually do.
+    """
+    if not resume:
+        return "off (start from video 1)"
+    chk = progress_load(cache_dir, account)
+    if not chk:
+        return "ON (no checkpoint yet -- nothing to resume)"
+    if not (chk.get("max_pages") == max_pages or chk.get("walked_all")):
+        # run_pipeline() refuses a checkpoint whose page cap differs; say so here
+        # rather than let the user believe Enter will resume.
+        return "ON (checkpoint ignored: it was made with max-pages=%s)" % chk.get("max_pages")
+    return "ON (%d/%s video(s) done, %s)" % (chk.get("done_index", 0),
+                                             chk.get("videos", "?"),
+                                             chk.get("updated_at") or "earlier")
+
+def _settings_pacing(cfg):
+    """Pace sub-menu. Writes cfg delay_min/delay_max; returns nothing."""
+    lo, hi = cfg.get("delay_min"), cfg.get("delay_max")
+    same = (lo, hi) == (DELAY_MIN, DELAY_MAX)
+    options = [
+        ("default", "%s-%ss (default)" % (_fmt_num(DELAY_MIN), _fmt_num(DELAY_MAX)),
+         "the pace that avoids Instagram's throttle"),
+        ("off", "0-0s (no delay)", "fast; expect feedback_required on a long walk"),
+        ("custom", "custom\u2026", "two numbers, min and max"),
+    ]
+    choice, _ = UI.menu("pacing -- seconds to wait between media-info probes", options,
+                        default="default" if same else ("off" if not (lo or hi) else "custom"))
+    if choice == "default":
+        cfg["delay_min"], cfg["delay_max"] = DELAY_MIN, DELAY_MAX
+    elif choice == "off":
+        cfg["delay_min"] = cfg["delay_max"] = 0.0
+    else:
+        cfg["delay_min"] = ask_float("min delay seconds", cfg.get("delay_min") or 0.0)
+        cfg["delay_max"] = ask_float("max delay seconds", cfg.get("delay_max") or 0.0)
+    lo, hi = cfg["delay_min"], cfg["delay_max"]
+    if lo > hi:                      # resolve_delay() would swap silently; say it
+        UI.warn("pacing: min %s > max %s -- swapped to %s-%s"
+                % (_fmt_num(lo), _fmt_num(hi), _fmt_num(min(lo, hi)), _fmt_num(max(lo, hi))))
+
+def _settings_cookie(cfg, cookie):
+    """Cookie sub-menu: inspect / re-paste / re-read / how-to. Never shows a value."""
+    options = [
+        ("keep", "keep it as is", ""),
+        ("paste", "paste a new cookie string", "overwrites what is in memory"),
+        ("reread", "re-read cookies.txt from disk", "after fixing it in an editor"),
+        ("help", "show how to copy these values from the browser", "never shows values"),
+    ]
+    choice, _ = UI.menu("cookie -- names only, values are never shown", options,
+                        default="keep")
+    if choice == "reread":
+        for path in COOKIE_FILES:
+            try:
+                fresh = load_cookie_from_file(path)
+            except ValueError as e:
+                UI.warn("cookie: %s" % e)
+                continue
+            if fresh:
+                return fresh
+        UI.fail("cookie: still nothing usable in %s" % ", ".join(COOKIE_FILES))
+    elif choice == "paste":
+        # structure-only validation (ui.ask_secret validate hook): >=1 name=value
+        return _paste_cookie(cfg)
+    elif choice == "help":
+        cookie_help()
+    # "keep" and "help" both leave the cookie untouched
+    for name, present in cookie_report(cookie):
+        UI.kv(name, "present" if present else UI.c("MISSING", "yellow"), 12)
+    return cookie
+
+def _settings_menu(cfg, cookie):
+    """One menu for the knobs the interactive flow used to hide behind flags.
+
+    WS-A owns the BEHAVIOUR of delay_min/delay_max/resume (resolve_delay :487,
+    pace :497, the resume gate :822). This screen only edits the cfg values the
+    prompts would otherwise never reach.
+    """
+    while True:
+        lo, hi = cfg.get("delay_min") or 0.0, cfg.get("delay_max") or 0.0
+        options = [
+            ("pacing", _pacing_label(lo, hi),
+             "safe: avoids feedback_required" if (lo or hi) else "unthrottled"),
+            # default comes from cfg, so --no-resume survives "just press Enter"
+            ("resume", _resume_label(cfg["cache_dir"], cfg["account"],
+                                     cfg.get("resume"), cfg.get("max_pages", 0)),
+             "checkpoint is written every 50 videos"),
+            ("cookie", cookie_summary(cookie) if cookie else "none loaded",
+             "names only, never values"),
+            ("back", "return without changing anything", ""),
+        ]
+        default = "resume" if cfg.get("resume") else "back"
+        choice, _ = UI.menu("settings (Enter accepts every default, nothing to memorise)",
+                            options, default=default)
+        if choice == "pacing":
+            _settings_pacing(cfg)
+        elif choice == "resume":
+            # cfg_defaults seeded `resume` from --no-resume/--refresh
+            # (main(): "resume": not (args.no_resume or args.refresh)). Entering
+            # this branch is the ONLY way it flips, so a bare Enter on the menu
+            # above can never override --no-resume.
+            cfg["resume"] = not cfg.get("resume", True)
+        elif choice == "cookie":
+            if cookie:
+                cookie = _settings_cookie(cfg, cookie)
+                cfg["_cookie"] = cookie
+            else:
+                UI.skip("cookie: none loaded -- the paste prompt comes first")
+        else:
+            return cookie
+
+def _paste_cookie(cfg):
+    """Paste + optional write-back. Returns the cookie string, or None."""
     try:
-        pasted = UI.ask_secret()
+        pasted = UI.ask_secret("cookie string (all names, or one raw line)",
+                              validate=_cookie_structure_check)
     except EOFError:
         raise StdinClosed()
     if not pasted:
         return None
     UI.ok("cookie: accepted from prompt (%d names, value not shown)" % pasted.count("="))
-    if ask_yes("Write it to cookies.txt? (plaintext account credential!)", default=False):
-        target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
-        try:
-            with open(target, "w", encoding="utf-8") as fh:
-                fh.write(pasted + "\n")
-            UI.warn("cookie: written to %s -- it is a credential, keep it gitignored"
-                    " and never commit it" % target)
-        except OSError as e:
-            UI.fail("cookie: could not write %s: %s" % (target, e))
+    for warning in cookie_warnings(pasted):
+        UI.warn(warning)
+    _save_cookie(pasted)
     return pasted
+
+def _cookie_structure_check(raw):
+    """Structure ONLY: does this parse into >= 1 `name=value` pair?
+
+    Never looks at a value, never validates a name against Instagram -- the
+    server is what judges a cookie. This only catches a paste that is obviously
+    not a cookie (a URL, a single word, a stray newline).
+    """
+    pairs = _COOKIE_PAIR.findall(raw or "")
+    if not pairs:
+        return False, "that does not look like a cookie (need at least one name=value)"
+    return True, ""
+
+def _save_cookie(pasted):
+    """Write the pasted cookie to cookies.txt WITHOUT destroying a Netscape file.
+
+    The old code overwrote unconditionally with a single raw line (:1310),
+    which silently threw away the rur/mid/ig_did rows and the browser's escape
+    encoding. Now: a Netscape file is preserved (the pasted line is UPDATED in
+    place, or appended), and "overwrite with the one-liner" is an explicit choice.
+    """
+    target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as fh:
+            existing = fh.read()
+    except OSError:
+        existing = ""
+    is_netscape = any(len(ln.split("\t")) >= 7 for ln in existing.splitlines()
+                      if ln.strip() and not ln.strip().startswith("#"))
+    if not is_netscape:
+        _write_cookie_file(target, pasted + "\n")
+        return
+    options = [
+        ("update", "keep the Netscape file and update/write those name(s)",
+         "everything else in the file is left alone"),
+        ("replace", "replace the whole file with this raw one-liner",
+         "loses the other names and the escape encoding"),
+        ("skip", "do not write anything", "keeps the paste in memory only"),
+    ]
+    choice, _ = UI.menu("cookies.txt is a Netscape/yt-dlp file -- what should I write?",
+                        options, default="update")
+    if choice == "skip":
+        return
+    if choice == "replace":
+        _write_cookie_file(target, pasted + "\n")
+        return
+    pairs = dict(p.split("=", 1) for p in _COOKIE_PAIR.findall(pasted))
+    seen = set()
+    out = []
+    for line in existing.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 7 and "instagram.com" in fields[0] and fields[5] in pairs:
+            seen.add(fields[5])
+            fields[6] = pairs[fields[5]]
+            line = "\t".join(fields)
+        out.append(line)
+    for name, value in pairs.items():
+        if name not in seen:
+            out.append(".instagram.com\tTRUE\t/\tTRUE\t0\t%s\t%s" % (name, value))
+    _write_cookie_file(target, "\n".join(out).rstrip("\n") + "\n")
+
+def _write_cookie_file(target, text):
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        UI.warn("cookie: written to %s -- it is a credential, keep it gitignored"
+                " and never commit it" % target)
+    except OSError as e:
+        UI.fail("cookie: could not write %s: %s" % (target, e))
+
+def _settings_step(cfg, cookie):
+    """Build the settings review rows for `cfg` after `_settings_menu` ran."""
+    lo, hi = cfg.get("delay_min") or 0.0, cfg.get("delay_max") or 0.0
+    return [
+        ("pacing", _pacing_label(lo, hi)),
+        ("resume", _resume_label(cfg["cache_dir"], cfg["account"],
+                                 cfg.get("resume"), cfg.get("max_pages", 0))),
+    ]
 
 def _choose_source(cfg_defaults, cfg):
     """Numbered menu for the search mode. Returns (label, cache_dir)."""
@@ -1078,6 +1685,18 @@ def _interactive(cfg_defaults):
                     "min duration seconds (shorter videos are skipped)",
                     cfg_defaults["min_duration_sec"], 0.0,
                     hint="live archives are usually 3000s+")
+                # Settings screen. GATED on `first` and NOT from_cache: pacing and
+                # resume only mean anything when this run will actually probe
+                # Instagram, so the "search again" pass (the else below) must not
+                # reach it. `delay_min`/`delay_max`/`resume` were seeded in main()
+                # from --delay-min/--delay-max/--no-resume, so defaults shown here
+                # ARE the flags; pressing Enter changes nothing.
+                cookie = _settings_menu(cfg, cookie)
+                cookie = cfg.pop("_cookie", cookie)
+                source = "%s (pacing %s, resume %s)" % (
+                    source, _pacing_label(cfg.get("delay_min") or 0.0,
+                                          cfg.get("delay_max") or 0.0),
+                    "on" if cfg.get("resume") else "off")
         else:
             source = "cached transcripts only (no Instagram request)"
             cfg["from_cache"], cfg["refresh"] = True, False
@@ -1092,8 +1711,8 @@ def _interactive(cfg_defaults):
         if not cfg["from_cache"]:
             review.append(("max pages", str(cfg["max_pages"] or "ALL")))
             review.append(("min duration", "%gs" % cfg["min_duration_sec"]))
-        review.append(("cookie", UI.c("loaded (value never shown)", "green")
-                       if (_COOKIE or cookie) else "(not needed)"))
+            review.extend(_settings_step(cfg, cookie))
+        review.append(("cookie", _cookie_row(cookie)))
         UI.review(review, "review -- run this?")
 
         if not ask_yes("run this?", default=True):
@@ -1122,7 +1741,7 @@ def _interactive(cfg_defaults):
         ])
         if not ask_yes("\nsearch AGAIN with different keywords (re-uses the local cache,"
                        " no re-download)?", default=False):
-            return 0
+            return 4 if (stats.get("blocked") or stats.get("incomplete")) else 0
 
 def main(argv=None):
     global _COOKIE, UI
@@ -1147,7 +1766,19 @@ def main(argv=None):
     ap.add_argument("--from-cache", action="store_true",
                     help="match the cached .srt files only; never touch Instagram")
     ap.add_argument("--refresh", action="store_true",
-                    help="ignore the cache and re-download every subtitle")
+                    help="ignore the cache and re-download every subtitle"
+                         " (also forces a fresh walk: implies --no-resume)")
+    ap.add_argument("--delay-min", type=float, default=DELAY_MIN, metavar="SEC",
+                    help="min seconds to wait between media-info probes"
+                         " (default %.1f; 0 with --delay-max 0 disables pacing)"
+                         % DELAY_MIN)
+    ap.add_argument("--delay-max", type=float, default=DELAY_MAX, metavar="SEC",
+                    help="max seconds to wait between media-info probes"
+                         " (default %.1f; delay is a random uniform in"
+                         " [min,max])" % DELAY_MAX)
+    ap.add_argument("--no-resume", action="store_true",
+                    help="ignore the saved walk checkpoint and start from video 1"
+                         " (--refresh implies this)")
     ap.add_argument("--feed", type=int, default=3, metavar="N",
                     help="inline match lines printed per kept archive, 0 = none (default 3)")
     ui_group = ap.add_argument_group("terminal UI")
@@ -1183,6 +1814,9 @@ def main(argv=None):
         "from_cache": args.from_cache,
         "refresh": args.refresh,
         "feed": args.feed,
+        "delay_min": args.delay_min,
+        "delay_max": args.delay_max,
+        "resume": not (args.no_resume or args.refresh),
     }
     if interactive_mode:
         defaults["account"] = args.account.lstrip("@") if args.account else None
@@ -1207,6 +1841,15 @@ def main(argv=None):
         else:
             cookie_help()
             return 2
+    elif args.from_cache:
+        # the flag/env/constant path is reported by resolve_cookie() above; the
+        # banner would only repeat it, so the name-level verdict goes to the
+        # banner row. Never a value, only names and presence.
+        pass
+    else:
+        UI.ok("cookie: --cookie/IG_COOKIE -- %s" % cookie_summary(cookie))
+        for warning in cookie_warnings(cookie):
+            UI.warn(warning)
 
     defaults["account"] = args.account.lstrip("@")
     defaults["keywords"] = keywords
@@ -1214,15 +1857,14 @@ def main(argv=None):
         UI.banner(defaults["account"], keywords,
                   "cache only (%s)" % os.path.abspath(args.cache_dir) if args.from_cache
                   else "scrape Instagram%s" % (", refresh" if args.refresh else ""),
-                  "loaded (%d names, value hidden)" % str(cookie).count("=") if cookie
-                  else "not needed",
+                  cookie_summary(cookie) if cookie else "not needed",
                   extra=["output   %s" % os.path.abspath(args.out)])
     try:
-        run_pipeline(defaults)
+        stats = run_pipeline(defaults)
     except AccountNotFound as e:
         UI.fail("error: %s" % _account_error_msg(defaults["account"], str(e)))
         return 3
-    return 0
+    return 4 if (stats.get("blocked") or stats.get("incomplete")) else 0
 
 def _account_error_msg(account, detail):
     """One actionable line for `AccountNotFound`."""

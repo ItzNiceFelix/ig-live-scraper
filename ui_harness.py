@@ -34,6 +34,7 @@ Deliberate simplifications (see the checklist this prints at the end):
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -458,8 +459,441 @@ def check_exit_codes(cfg):
     if not case4:
         lines.append("  -> interrupted runs would surface a traceback / wrong code")
 
+    # ---- CASE 5/6: a totally-blocked run (NOT cache-shaped) must not exit 0.
+    # Offline simulation of `media-info` failing for every video: the staged
+    # copy gets a `sitecustomize.py` that answers the GraphQL enumeration with
+    # one real-shaped video node and raises HTTPError 400 feedback_required for
+    # every media-info URL -- exactly what Instagram does when it throttles a
+    # session.  No network, no stdlib shadowing.
+    case5 = case6 = True
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            import shutil
+            for fn in sorted(os.listdir(HERE)):
+                if fn.endswith(".py") and fn != os.path.basename(__file__):
+                    shutil.copyfile(os.path.join(HERE, fn), os.path.join(td, fn))
+            with open(os.path.join(td, "sitecustomize.py"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(_BLOCKED_SHIM)
+            err = {"PYTHONPATH": td, "IG_COOKIE": "x=y"}
+            cmd = [cfg["script"], "--account=x", "--keywords=x", "--max-pages=1",
+                   "--out=./bo", "--cache-dir=./bc", "--plain"]
+            rc5, out5, err5 = run(cmd, cwd=td, env=err)
+            body5 = strip_ansi((out5 + err5).decode("utf-8", "replace"))
+            blocked5 = "BLOCKED: all" in body5
+            case5 = blocked5
+            lines.append("CASE-5 all-probes-failed       rc=%d blocked=%s"
+                         % (rc5, blocked5))
+            for ln in body5.splitlines():
+                t = ln.strip()
+                if t.startswith(("BLOCKED", "ERROR media-info")) or t.startswith("errors"):
+                    lines.append("  %s" % t[:150])
+            # the live shape: 7 DASH-short reels + 12 live-length videos.  Under
+            # stop-on-throttle only the FIRST live-length video is probed (it
+            # 400s and the walk stops): the retry-hammering that used to burn all
+            # 12 probes is exactly what workstream A removes.  So the invariants
+            # are now "it STOPPED early", "the pre-filter skips are still there"
+            # and "it is a THROTTLE, not a misleading empty run".
+            flat = " ".join(body5.split())
+            for want in ("inspected 8 |", "errors 1", "short=7", "BLOCKED: all 1",
+                         "throttle yes at video 8/19"):
+                if want not in flat:
+                    case5 = False
+                    lines.append("  MISSING invariant: %r" % want)
+            for ln in body5.splitlines():
+                t = ln.strip()
+                if "throttle " in t or t.startswith(("BLOCKED", "ERROR media-info")):
+                    lines.append("  %s" % t[:120])
+            case6 = rc5 != 0
+            lines.append("CASE-6 blocked != 0            rc=%d (%s)"
+                         % (rc5, "OK: a throttled run is not mistaken for 'no match'"
+                            if case6 else "FAILURE: throttled run exits 0"))
+        except OSError as e:
+            case5 = case6 = False
+            lines.append("  CASE-5/6 setup failed: %s" % e)
+
+    # ---- CASE 7/7b/8: pacing + stop-on-throttle + negative probe cache +
+    # resume.  Same `sitecustomize` trick, but the shim answers media-info
+    # normally for the first two videos, then throttles: the walk MUST stop
+    # there (not retry the remaining videos), the partial results MUST be kept,
+    # the probe verdicts MUST be cached so a re-run sends ZERO media-info
+    # requests, and a resumed run MUST skip the videos already done.
+    case7 = case7b = case8 = case7c = case7d = True
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            import shutil
+            for fn in sorted(os.listdir(HERE)):
+                if fn.endswith(".py") and fn != os.path.basename(__file__):
+                    shutil.copyfile(os.path.join(HERE, fn), os.path.join(td, fn))
+            with open(os.path.join(td, "sitecustomize.py"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(_THROTTLE_SHIM)
+            cf = os.path.join(td, "probes.txt")
+            with open(cf, "w", encoding="utf-8") as fh:
+                fh.write("0")
+
+            def stage(extra, n=0):
+                with open(cf, "w", encoding="utf-8") as fh:
+                    fh.write(str(n))
+                env = {"PYTHONPATH": td, "IG_COOKIE": "x=y", "THROTTLE_COUNT_FILE": cf}
+                return run([cfg["script"], "--account=x", "--keywords=x",
+                            "--max-pages=1", "--out=./to", "--cache-dir=./tc",
+                            "--plain", "--delay-min", "0", "--delay-max", "0"] + extra,
+                           cwd=td, env=env)
+
+            def probes():
+                try:
+                    with open(cf, encoding="utf-8") as fh:
+                        return int((fh.read() or "0").strip())
+                except (OSError, ValueError):
+                    return -1
+
+            rc7, out7, err7 = stage([])
+            body7 = strip_ansi((out7 + err7).decode("utf-8", "replace"))
+            flat7 = " ".join(body7.split())
+            stopped = "THROTTLE:" in body7 and "throttle     yes at video 3/" in body7
+            partial = "inspected    3 |" in body7
+            distinct = "BLOCKED: all" not in body7
+            kept = "SKIP live archive, no video_subtitles_locale" in body7
+            case7 = rc7 == 4 and stopped and partial and distinct and kept
+            lines.append("CASE-7 throttle-stop           rc=%d walked_stopped=%s"
+                         " partial_kept=%s not_blocked=%s probes=%d"
+                         % (rc7, stopped, partial, distinct, probes()))
+            for ln in body7.splitlines():
+                t = ln.strip()
+                if t.startswith(("THROTTLE", "inspected", "throttle", "skipped")):
+                    lines.append("  %s" % t[:150])
+
+            # 7b: the SAME cache dir, walked from the TOP with resume suppressed.
+            # Videos 1-2 were judged last time, so the probe cache answers them
+            # with NO request; the walk then probes what it has not seen and is
+            # throttled again.  Without the probe cache all 5 would be probed.
+            rc7b, out7b, err7b = stage(["--no-resume"])
+            body7b = strip_ansi((out7b + err7b).decode("utf-8", "replace"))
+            flat7b = " ".join(body7b.split())
+            cached_marks = body7b.count("SKIP cached (")
+            served7b = probes()
+            case7b = (served7b < 5 and cached_marks >= 2 and "cached=2" in flat7b)
+            lines.append("CASE-7b negative-cache reuse  rc=%d fresh_probes=%d/5"
+                         " cached_skips=%d -> %s"
+                         % (rc7b, served7b, cached_marks,
+                            "OK: the 2 judged videos were answered from the probe"
+                            " cache and never re-requested" if case7b
+                            else "FAILURE: judged videos were probed again"))
+            if "cached=2" not in flat7b:
+                lines.append("  MISSING invariant: 'cached=2' (summary counter)")
+            for ln in body7b.splitlines():
+                t = ln.strip()
+                if t.startswith(("SKIP cached", "cached", "inspected", "skipped")):
+                    lines.append("  %s" % t[:140])
+
+            # 8: resume -- replay a recorded walk.  Insert a synthetic 50-video
+            # prefix ahead of the 5 real nodes and pretend the first 50 finished,
+            # so the saved done_index=50 is valid for the freshly re-walked list.
+            # A resumed run MUST announce RESUMING, skip to video 51, and so
+            # never touch (or probe) videos 1-50 -- which are not cached, so a
+            # build that ignored the checkpoint would ask for all 50.
+            os.environ["THROTTLE_SYNTH"] = "1"
+            open(cf, "w", encoding="utf-8").write("0")
+            prog = os.path.join(td, "tc", "x.progress.json")
+            with open(prog, encoding="utf-8") as fh:
+                ck = json.load(fh)
+            ck.update({"synth_posts": 1, "videos": 55, "posts": 55,
+                       "done_index": 50, "last_index": 49})
+            with open(prog, "w", encoding="utf-8") as fh:
+                json.dump(ck, fh)
+            env8 = {"PYTHONPATH": td, "IG_COOKIE": "x=y",
+                    "THROTTLE_COUNT_FILE": cf, "THROTTLE_SYNTH": "1"}
+            rc8, out8, err8 = run([cfg["script"], "--account=x", "--keywords=x",
+                                   "--max-pages=1", "--out=./to", "--cache-dir=./tc",
+                                   "--plain", "--delay-min", "0", "--delay-max", "0"],
+                                  cwd=td, env=env8)
+            body8 = strip_ansi((out8 + err8).decode("utf-8", "replace"))
+            flat8 = " ".join(body8.split())
+            resumed = "RESUMING" in body8
+            skipped_first = "resume: skipping the first 50 video(s)" in flat8
+            started_late = "continuing at LIVE00" in body8
+            served8 = probes()
+            # 50 synthetic videos are un-cached: a build that ignored the
+            # checkpoint would probe them AND LIVE00 (>=51 requests)
+            case8 = (rc8 == 4 and resumed and skipped_first and started_late
+                     and served8 <= 3)
+            lines.append("CASE-8 resume checkpoint       rc=%d announced=%s"
+                         " skipped_to_video51=%s fresh_probes=%d (51 = ignored"
+                         " checkpoint) -> %s"
+                         % (rc8, resumed, skipped_first, served8,
+                            "OK: restarts at the saved video, not index 0"
+                            if case8 else "FAILURE: the resumed walk re-probed from 0"))
+            os.environ.pop("THROTTLE_SYNTH", None)
+            for ln in body8.splitlines():
+                t = ln.strip()
+                if t.startswith(("RESUMING", "resume:", "inspected", "throttle")):
+                    lines.append("  %s" % t[:150])
+
+            # 7c: a SHORT video is short-skipped on the cheap DASH pre-filter and
+            # its `reel-short` verdict is written to the probe cache.  A re-run
+            # MUST answer it from that cache with NO probe at all -- the pre-filter
+            # is reordered to run AFTER the cache lookup, so the cached verdict
+            # wins.  Asserted two ways: no SKIP line printed, AND the fresh-probe
+            # count unchanged (a re-probe of pk 777 would bump it by one).
+            os.environ["THROTTLE_SHORT"] = "1"
+            open(cf, "w", encoding="utf-8").write("0")
+            # wipe tc so the short is probed/never-probed from a clean slate
+            try:
+                shutil.rmtree(os.path.join(td, "tc"))
+            except OSError:
+                pass
+            env7c = {"PYTHONPATH": td, "IG_COOKIE": "x=y", "THROTTLE_COUNT_FILE": cf,
+                     "THROTTLE_SHORT": "1"}
+            # `--no-resume`: the first run leaves a walk checkpoint, and a resumed
+            # run replays it as a REPLAY (every video is re-judged, which mints
+            # fresh `errors`, not cached skips) -- the probe cache is exercised
+            # only on a top-to-bottom walk, which is what this case asserts.
+            rc7c, out7c, err7c = run([cfg["script"], "--account=x", "--keywords=x",
+                                      "--max-pages=1", "--out=./to", "--cache-dir=./tc",
+                                      "--plain", "--no-resume",
+                                      "--delay-min", "0", "--delay-max", "0"],
+                                     cwd=td, env=env7c)
+            body7c = strip_ansi((out7c + err7c).decode("utf-8", "replace"))
+            flat7c = " ".join(body7c.split())
+            first7c = "SHRT0: SKIP reel (dash duration 90.0s" in flat7c
+            skipped7c = probes()
+            # run 2: identical, warm tc -- the cached reel-short must serve it
+            open(cf, "w", encoding="utf-8").write("0")
+            rc7c2, out7c2, err7c2 = run([cfg["script"], "--account=x", "--keywords=x",
+                                         "--max-pages=1", "--out=./to", "--cache-dir=./tc",
+                                         "--plain", "--no-resume",
+                                         "--delay-min", "0", "--delay-max", "0"],
+                                        cwd=td, env=env7c)
+            body7c2 = strip_ansi((out7c2 + err7c2).decode("utf-8", "replace"))
+            flat7c2 = " ".join(body7c2.split())
+            served7c2 = probes()
+            no_probe7c = "SHRT0: SKIP reel (dash duration 90.0s" not in flat7c2
+            short_cached = "SHRT0: SKIP cached (reel-short" in flat7c2
+            same_probes = served7c2 == skipped7c
+            case7c = (rc7c == 4 and rc7c2 == 4 and first7c and no_probe7c
+                      and short_cached and same_probes)
+            lines.append("CASE-7c reel-short cache       run1 short_skipped=%s probes=%d"
+                         " | run2 no_reprobe=%s cached_line=%s probes=%d -> %s"
+                         % (first7c, skipped7c, no_probe7c, short_cached, served7c2,
+                            "OK: the cached reel-short was honoured with no probe"
+                            if case7c else "FAILURE: the short was re-probed or"
+                            " its verdict was not cached"))
+            for ln in body7c2.splitlines():
+                t = ln.strip()
+                if t.startswith(("SHRT0", "skipped", "cache")):
+                    lines.append("  run2> %s" % t[:140])
+
+            # 7d: the summary must report the PROBE cache honestly.  Run 2 above
+            # served at least the short from `*.probe.json`; the `cache` line must
+            # therefore show a non-zero probe-hit count (the old build printed the
+            # transcript-only pair `hits=0 size=0` no matter how warm the probe
+            # cache was), and the `skipped ... cached=N` counter must agree.
+            probe_hits = None
+            cached_counter = None
+            m = re.search(r"cache\s+probe hits=(\d+)\s+\|\s+transcript hits=(\d+)"
+                          r"\s+\|\s+transcripts=(\d+)", flat7c2)
+            if m:
+                probe_hits = int(m.group(1))
+            m2 = re.search(r"skipped\s+reel=\d+ short=\d+ no_caption=\d+ cached=(\d+)",
+                           flat7c2)
+            if m2:
+                cached_counter = int(m2.group(1))
+            honest = (probe_hits is not None and probe_hits >= 1
+                      and cached_counter is not None
+                      and cached_counter == probe_hits)
+            case7d = honest
+            lines.append("CASE-7d honest cache counters  probe_hits=%s cached=%s"
+                         " line=%s -> %s"
+                         % (probe_hits, cached_counter,
+                            repr(m.group(0)[:80]) if m else "(missing)",
+                            "OK: probe-cache hits are reported and agree with the"
+                            " cached skip counter" if honest
+                            else "FAILURE: the summary does not report probe-cache"
+                            " hits truthfully"))
+            os.environ.pop("THROTTLE_SHORT", None)
+        except OSError as e:
+            case7 = case7b = case8 = case7c = case7d = False
+            lines.append("  CASE-7/7b/7c/7d/8 setup failed: %s" % e)
+
+    # ---- CASE 7e: cold vs warm on the SAME cache dir must match IDENTICALLY.
+    # A cold run pins the transcript of a keyword-bearing live archive and keeps
+    # it; the warm rerun walks the same dir, hits the pinned .srt, and MUST keep
+    # the same archive with the same keyword/count.  The old build resumed past
+    # the checkpoint's done_index and discarded every pinned transcript before
+    # the matching loop ran, so the warm run silently lost the match.
+    # ---- CASE 7e: cold vs warm on the SAME cache dir must match IDENTICALLY.
+    # Run 1 is a scrape that PINS WARMKEEP's transcript, then throttles on the
+    # 4th video -- so it stops with a resume checkpoint whose done_index points
+    # PAST the pinned transcript.  Run 2 walks the same dir and MUST still keep
+    # WARMKEEP with the same keyword/count.  The old build skipped every video
+    # before done_index before the matching loop, so the pinned transcript was
+    # dropped and the warm run lost the match the cold run found.
+    case7e = True
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            import shutil
+            for fn in sorted(os.listdir(HERE)):
+                if fn.endswith(".py") and fn != os.path.basename(__file__):
+                    shutil.copyfile(os.path.join(HERE, fn), os.path.join(td, fn))
+            with open(os.path.join(td, "sitecustomize.py"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(_WARM_SHIM)
+            wc = os.path.join(td, "warmcount.txt")
+
+            def wprobes():
+                try:
+                    with open(wc, encoding="utf-8") as fh:
+                        return int((fh.read() or "0").strip())
+                except (OSError, ValueError):
+                    return -1
+
+            env7e = {"PYTHONPATH": td, "IG_COOKIE": "x=y", "WARM_COUNT_FILE": wc}
+            cmd7e = [cfg["script"], "--account=x", "--keywords=ceguk",
+                     "--max-pages=1", "--out=./wo", "--cache-dir=./wc",
+                     "--plain", "--delay-min", "0", "--delay-max", "0"]
+
+            def kept_line(body):
+                """The `WARMKEEP: KEPT -- <keyword>` line, or None."""
+                m3 = re.search(r"(WARMKEEP: KEPT -- [^|]+)", " ".join(body.split()))
+                return m3.group(1).strip() if m3 else None
+
+            open(wc, "w", encoding="utf-8").write("0")
+            rc_c, out_c, err_c = run(cmd7e, cwd=td, env=env7e)
+            body_c = strip_ansi((out_c + err_c).decode("utf-8", "replace"))
+            cold_kept = kept_line(body_c)
+            cold_n = re.search(r"\[matching\] (\d+) transcript[^ ]*", body_c)
+            cold_probes = wprobes()
+            # run 1 MUST have stopped on the throttle -- that is what leaves the
+            # resume checkpoint the warm run has to cope with
+            cold_throttled = "THROTTLE:" in body_c or "throttle     yes" in body_c
+            prog = os.path.join(td, "wc", "x.progress.json")
+            cold_resumable = os.path.isfile(prog)
+            # run 2: the SAME cache dir, unchanged -- the checkpoint left by
+            # run 1 is honoured exactly as a real rerun does
+            open(wc, "w", encoding="utf-8").write("0")
+            rc_w, out_w, err_w = run(cmd7e, cwd=td, env=env7e)
+            body_w = strip_ansi((out_w + err_w).decode("utf-8", "replace"))
+            warm_kept = kept_line(body_w)
+            warm_n = re.search(r"\[matching\] (\d+) transcript[^ ]*", body_w)
+            warm_probes = wprobes()
+            same_kept = cold_kept is not None and cold_kept == warm_kept
+            same_n = (cold_n is not None and warm_n is not None
+                      and cold_n.group(1) == warm_n.group(1))
+            # the warm run must NOT re-probe the pinned video: it is served from
+            # cache, so it cannot be the source of the throttle
+            no_reprobe = warm_probes < cold_probes
+            case7e = (rc_c == 4 and rc_w == 4 and cold_throttled and cold_resumable
+                      and same_kept and same_n and no_reprobe)
+            lines.append("CASE-7e cold==warm matches    run1 kept=%r n=%s probes=%d"
+                         " | run2 kept=%r n=%s probes=%d -> %s"
+                         % (cold_kept, cold_n.group(1) if cold_n else "?",
+                            cold_probes, warm_kept,
+                            warm_n.group(1) if warm_n else "?", warm_probes,
+                            "OK: the warm rerun keeps the same archive with the"
+                            " same keyword/count" if case7e
+                            else "FAILURE: a cold run and a warm rerun disagree"
+                            " on the same cache dir"))
+            for tag, body in (("run1>", body_c), ("run2>", body_w)):
+                for ln in body.splitlines():
+                    t = ln.strip()
+                    if t.startswith(("WARMKEEP", "WARMCOLD", "WARMTHRD",
+                                     "resume:", "[matching]", "inspected",
+                                     "keywords", "cache ", "RESUMING")):
+                        lines.append("  %s %s" % (tag, t[:140]))
+            if not same_kept:
+                lines.append("  MISSING invariant: the same WARMKEEP match on both"
+                             " runs (cold=%r warm=%r)" % (cold_kept, warm_kept))
+            if not cold_resumable:
+                lines.append("  MISSING invariant: run 1 left a resume checkpoint"
+                             " (so the warm path is actually exercised)")
+        except OSError as e:
+            case7e = False
+            lines.append("  CASE-7e setup failed: %s" % e)
+
+
+    # ---- CASE 9: the interactive flow's settings screen.  Drives `-i` with
+    # scripted stdin through the whole settings menu, then aborts at the review
+    # screen so nothing is ever run.  Three things must hold:
+    #   (a) the settings step renders on the SCRAPE path (pacing + resume rows);
+    #   (b) the "search again" pass -- which re-matches the cache in-process and
+    #       never probes Instagram -- must show NO pacing and NO resume prompt;
+    #   (c) no prompt may accept a 'search' answer that skips the settings step
+    #       on the first pass, and no cookie VALUE may appear in the output.
+    # A fake cookie is supplied so the flow never reaches the paste prompt; it is
+    # used only as text here and no request is made (we abort at "run this?").
+    case9 = True
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            import shutil
+            for fn in sorted(os.listdir(HERE)):
+                if fn.endswith(".py") and fn != os.path.basename(__file__):
+                    shutil.copyfile(os.path.join(HERE, fn), os.path.join(td, fn))
+            os.makedirs(os.path.join(td, "c"), exist_ok=True)
+            with open(os.path.join(td, "c", "AAAABBBBCCCC.srt"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("1\n00:00:01,000 --> 00:00:02,000\ncekuk disana\n")
+            with open(os.path.join(td, "c", "AAAABBBBCCCC.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({"code": "AAAABBBBCCCC", "url": "https://x/", "locale": "id_ID",
+                           "duration_seconds": 3500.0, "caption": "live"}, fh)
+            secret = "SENTINELVALUEZZ12345"
+            # platform=x, keywords, out, cache, source=2(scrape), pages=1,
+            # min-dur default, settings -> back, review -> no, search again -> no
+            scripted = "\n".join([
+                "x", "cekuk", "", "c", "2", "1", "",
+                "4",            # settings -> back (default row)
+                "n",            # review: do not run
+                "y",            # search AGAIN (offline, cache only)
+                "cekuk",        # keywords for the second pass
+                "n",            # do not run this one either
+            ]) + "\n"
+            rc9, out9, err9 = run([cfg["script"], "-i"], cwd=td, stdin=scripted.encode(),
+                                  env={"IG_COOKIE": "sessionid=%s; csrftoken=CS; mid=M;"
+                                                     " rur=R; ig_did=D; ds_user_id=7" % secret})
+            body9 = strip_ansi((out9 + err9).decode("utf-8", "replace"))
+            flat9 = " ".join(body9.split())
+            # (a) settings rendered on the scrape pass
+            has_settings = "settings (Enter accepts every default" in body9
+            has_pacing = "pacing" in body9 and "between probes" in body9
+            has_resume = "resume" in body9 and "(start from video 1)" in body9
+            # (b) the second (search-again) pass must not re-ask pacing/resume.
+            # Split on the second "- search again -" header and check what follows.
+            idx = body9.find("- search again -")
+            tail = body9[idx:] if idx >= 0 else ""
+            # the second pass prints the source line, then review; nothing else
+            no_pacing_again = "between probes" not in tail.split("review -- run this?")[0]
+            no_resume_again = "(start from video 1)" not in tail.split("review -- run this?")[0]
+            # (c) the credential value must never be printed
+            leaked = secret in body9 or "sessionid=" + secret in body9
+            case9 = all([has_settings, has_pacing, has_resume,
+                         no_pacing_again, no_resume_again, not leaked])
+            lines.append("CASE-9 interactive settings  rc=%d settings_shown=%s"
+                         " pacing_row=%s resume_row=%s no_reask_on_2nd_pass=%s"
+                         " cookie_leak=%s -> %s"
+                         % (rc9, has_settings, has_pacing, has_resume,
+                            no_pacing_again and no_resume_again, leaked,
+                            "OK: settings step renders once and its knob is never"
+                            " asked again on the cache-only pass"
+                            if case9 else "FAILURE: settings step or leak behaviour wrong"))
+            if not has_settings:
+                lines.append("  MISSING invariant: 'settings (Enter accepts every default'")
+            if not no_pacing_again:
+                lines.append("  MISSING invariant: no pacing prompt after"
+                             " '- search again -'")
+            if leaked:
+                lines.append("  !! the cookie VALUE was printed to the terminal")
+        except OSError as e:
+            case9 = False
+            lines.append("  CASE-9 setup failed: %s" % e)
+
     bad = [n for n, ok in (("CASE-1", case1), ("CASE-2", case2),
-                           ("CASE-3", case3), ("CASE-4", case4)) if not ok]
+                           ("CASE-3", case3), ("CASE-4", case4),
+                           ("CASE-5", case5), ("CASE-6", case6),
+                           ("CASE-7", case7), ("CASE-7b", case7b),
+                           ("CASE-7c", case7c), ("CASE-7d", case7d),
+                           ("CASE-7e", case7e),
+                           ("CASE-8", case8), ("CASE-9", case9)) if not ok]
     if bad:
         return "FAIL", lines + ["failing: %s" % ", ".join(bad)]
     return "PASS", lines
@@ -486,6 +920,237 @@ def check_help(cfg):
     return "PASS", lines + ["core CLI surface complete"]
 
 
+# Staged into the scratch dir as `sitecustomize.py` for CASE-5/6: GraphQL
+# enumeration answers normally (one real-shaped video node), every media-info
+# URL raises the response Instagram gives a throttled session.  `PYTHONPATH`
+# alone is not enough -- the script dir is what actually gets prepended, and
+# `Python314._pth` walls the stdlib off -- `sitecustomize` is imported by
+# `site` regardless and can patch urllib from inside the process.
+_BLOCKED_SHIM = '''\
+import io, json, urllib.error, urllib.request
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _Throttled(urllib.error.HTTPError):
+    def __init__(self):
+        super().__init__("https://i.instagram.com/", 400, "Bad Request", {}, None)
+
+    def read(self, n=None):
+        return b'{"message":"feedback_required","is_spam":true}'
+
+
+_SHORT = [40, 156, 16, 14, 10, 25, 30]   # real reels, DASH-skipped before media-info
+_NODES = [{"node": {"code": "SH%02d" % i, "pk": str(i), "media_type": 2,
+                    "video_duration": float(d), "caption": {"text": "reel"},
+                    "video_dash_manifest":
+                        '<MPD mediaPresentationDuration=\"PT%dS\"></MPD>' % d}}
+          for i, d in enumerate(_SHORT)]
+_NODES += [{"node": {"code": "TH%02d" % i, "pk": str(500 + i), "media_type": 2,
+                     "video_duration": 3500.0, "caption": {"text": "live"},
+                     "video_dash_manifest":
+                         '<MPD mediaPresentationDuration=\"PT3500S\"></MPD>'}}
+           for i in range(12)]
+
+_PAGE = {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
+    "edges": _NODES, "page_info": {"has_next_page": False, "end_cursor": None}}}}
+
+
+def _fake(req, *a, **k):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "media/" in url and "info" in url:
+        raise _Throttled()
+    return _Resp(json.dumps(_PAGE).encode())
+
+
+urllib.request.urlopen = _fake
+'''
+
+# Staged as `sitecustomize.py` for CASE-7/7b/8.  Five live-length videos; the
+# first two media-info probes answer normally (a live archive with NO caption
+# track -> a cached skip), the third and later raise the throttle.  Every probe
+# is counted into $THROTTLE_COUNT_FILE so the cases can assert how many live
+# requests a re-run actually made (0 after the negative cache is warm).
+_THROTTLE_SHIM = '''\
+import io, json, os, urllib.error, urllib.request
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+class _Throttled(urllib.error.HTTPError):
+    def __init__(self):
+        super().__init__("https://i.instagram.com/", 400, "Bad Request", {}, None)
+
+    def read(self, n=None):
+        return b'{"message":"feedback_required","is_spam":true}'
+
+_NODES = [{"node": {"code": "LIVE%02d" % i, "pk": str(100 + i), "media_type": 2,
+                    "video_duration": 3500.0, "caption": {"text": "live"},
+                    "video_dash_manifest":
+                        '<MPD mediaPresentationDuration="PT3500S"></MPD>'}}
+          for i in range(5)]
+
+# CASE-7c only: a sixth node whose DASH manifest is SHORTER than
+# --min-duration-sec, so the cheap pre-filter (manifest only, no request)
+# must short-skip it -- but only AFTER the probe cache has had its say.  It is
+# listed FIRST so its cached verdict is the first thing a re-run reaches.
+if os.environ.get("THROTTLE_SHORT"):
+    _NODES = [{"node": {"code": "SHRT0", "pk": "777", "media_type": 2,
+                        "video_duration": 90.0, "caption": {"text": "short"},
+                        "video_dash_manifest":
+                            '<MPD mediaPresentationDuration="PT90S"></MPD>'}}] + _NODES
+
+# CASE-8 only: 50 dummy video nodes AHEAD of the five real ones, so a resume
+# checkpoint of done_index=50 has a genuinely resumable walk to continue.  They
+# are never cached, so a build that ignored the checkpoint would probe all 50.
+if os.environ.get("THROTTLE_SYNTH"):
+    _NODES = [{"node": {"code": "SYN%02d" % i, "pk": str(9000 + i),
+                        "media_type": 2, "video_duration": 3500.0,
+                        "caption": {"text": "synth"},
+                        "video_dash_manifest":
+                            '<MPD mediaPresentationDuration="PT3500S"></MPD>'}}
+              for i in range(50)] + _NODES
+
+_PAGE = {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
+    "edges": _NODES, "page_info": {"has_next_page": False, "end_cursor": None}}}}
+
+_COUNT = os.environ.get("THROTTLE_COUNT_FILE", "")
+_THROTTLE_AFTER = int(os.environ.get("THROTTLE_AFTER", "2"))
+
+def _bump():
+    n = 0
+    if _COUNT and os.path.isfile(_COUNT):
+        try:
+            n = int(open(_COUNT).read().strip() or 0)
+        except ValueError:
+            n = 0
+    if _COUNT:
+        open(_COUNT, "w").write(str(n + 1))
+    return n + 1
+
+def _fake(req, *a, **k):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "media/" in url and "info" in url:
+        if _bump() > _THROTTLE_AFTER:
+            raise _Throttled()
+        pk = url.split("/media/")[1].split("/")[0]
+        return _Resp(json.dumps({"items": [{"pk": pk, "is_post_live_clips_media": True,
+                "video_duration": 3500.0, "video_subtitles_locale": None}]}).encode())
+    return _Resp(json.dumps(_PAGE).encode())
+
+urllib.request.urlopen = _fake
+'''
+
+# Staged as `sitecustomize.py` for CASE-7e: two live archives, ONE of which
+# carries the keyword.  Both answer media-info and download normally, so a cold
+# run PINS both transcripts; the second run walks the same cache dir.  The old
+# build resumed past the checkpoint's `done_index` and dropped every already-
+# pinned transcript BEFORE the matching loop, so the match a cold run found
+# vanished on the warm rerun.  The check asserts the two runs agree.
+# Staged as `sitecustomize.py` for CASE-7e.  It reproduces the real-world shape:
+# run 1 walks 3 live archives, PINS the first one's transcript, then the 4th
+# video throttles -- so the walk stops and a resume checkpoint is written with
+# done_index pointing past the pinned transcript.  Run 2 walks the SAME cache
+# dir.  The old build resumed past done_index and dropped the pinned transcript
+# before the matching loop, so the match run 1 found vanished on the rerun.
+# $THROTTLE_COUNT_FILE counts media-info requests so the case can assert the
+# warm run made none for the already-pinned video.
+_WARM_SHIM = '''\
+import io, json, os, urllib.error, urllib.request
+
+class _Resp(io.BytesIO):
+    def __init__(self, body):
+        super().__init__(body)
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=None):
+        return self._body if n is None else self._body[:n]
+
+class _Throttled(urllib.error.HTTPError):
+    def __init__(self):
+        super().__init__('https://i.instagram.com/', 400, 'Bad Request', {}, None)
+
+    def read(self, n=None):
+        return b'{"message":"feedback_required","is_spam":true}'
+
+# WARMKEEP carries the keyword; WARMCOLD does not; THROTTLE is the 4th video
+# and only ever raises -- it is the video the walk dies on both runs.
+_NODES = [
+    {"node": {"code": "WARMKEEP", "pk": "81", "media_type": 2,
+              "video_duration": 3500.0, "caption": {"text": "live"},
+              "video_dash_manifest":
+                  '<MPD mediaPresentationDuration="PT3500S"></MPD>'}},
+    {"node": {"code": "WARMCOLD", "pk": "82", "media_type": 2,
+              "video_duration": 3500.0, "caption": {"text": "live"},
+              "video_dash_manifest":
+                  '<MPD mediaPresentationDuration="PT3500S"></MPD>'}},
+    {"node": {"code": "WARMTHRD", "pk": "83", "media_type": 2,
+              "video_duration": 3500.0, "caption": {"text": "live"},
+              "video_dash_manifest":
+                  '<MPD mediaPresentationDuration="PT3500S"></MPD>'}},
+    {"node": {"code": "THROTTLE", "pk": "84", "media_type": 2,
+              "video_duration": 3500.0, "caption": {"text": "live"},
+              "video_dash_manifest":
+                  '<MPD mediaPresentationDuration="PT3500S"></MPD>'}},
+]
+_PAGE = {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
+    "edges": _NODES, "page_info": {"has_next_page": False, "end_cursor": None}}}}
+
+_CUE = "1" + chr(10) + "00:01:00,000 --> 00:01:04,000" + chr(10) + "%s" + chr(10)
+
+_SRT = {
+    "81": _CUE % "ini cegukan terus gitu ya",
+    "82": _CUE % "tidak ada yang cocok disini",
+    "83": _CUE % "juga tidak ada yang cocok",
+}
+
+_COUNT = os.environ.get("WARM_COUNT_FILE", "")
+
+def _bump():
+    n = 0
+    if _COUNT and os.path.isfile(_COUNT):
+        try:
+            n = int(open(_COUNT).read().strip() or 0)
+        except ValueError:
+            n = 0
+    if _COUNT:
+        open(_COUNT, "w").write(str(n + 1))
+    return n + 1
+
+def _fake(req, *a, **k):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    if "media/" in url and "info" in url:
+        pk = url.split("/media/")[1].split("/")[0]
+        _bump()
+        if pk == "84":
+            raise _Throttled()
+        return _Resp(json.dumps({"items": [{"pk": pk,
+                "is_post_live_clips_media": True, "video_duration": 3500.0,
+                "video_subtitles_locale": "id_ID",
+                "video_subtitles_uri": "https://srt/%s.srt" % pk}]}).encode())
+    if url.endswith(".srt"):
+        return _Resp(_SRT[url.rsplit("/", 1)[1][:-4]].encode())
+    return _Resp(json.dumps(_PAGE).encode())
+
+urllib.request.urlopen = _fake
+'''
+
 CHECKLIST = [
     ("ANSI hygiene", "no \\x1b[ on a pipe unless --color (with and without NO_COLOR=1)"),
     ("Progress in place", "MANY \\r, FEW \\n during the extraction loop"),
@@ -494,6 +1159,12 @@ CHECKLIST = [
     ("from-cache exit 0", "offline run succeeds"),
     ("missing cookie != 0", "credential failure exits non-zero"),
     ("bad account != 0", "unknown username is a failure, not a silent empty run"),
+    ("blocked != 0", "every-probe-failed (throttle) prints BLOCKED and exits non-zero"),
+    ("throttle stops", "first feedback_required aborts the walk, keeps partials, exit 4"),
+    ("probe cache", "no-caption/reel pk is never probed twice (0 requests on re-run)"),
+    ("reel-short cache", "a cached reel-short skip is honoured with NO probe on re-run"),
+    ("honest counters", "summary reports probe-cache hits (not transcripts-only)"),
+    ("resume", "a restarted walk continues at the saved video, not index 0"),
     ("Ctrl-C clean", "exit 130, no traceback on stderr"),
     ("--no-color", "flag exists + honoured"),
     ("--quiet", "flag exists + suppresses per-item chatter"),
@@ -535,6 +1206,8 @@ def main():
     cfg["scratch_out"] = os.path.join(cfg["out_dir"], "out")
     cfg["scratch_cache"] = os.path.join(cfg["out_dir"], "cache")
     cfg["progress_cache"] = os.path.join(cfg["out_dir"], "progress_cache")
+    # where re-imports inside the CASE-5/6 urllib shim may still find the stdlib
+    cfg["stdlib_dir"] = os.path.dirname(os.path.abspath(os.__file__))
     os.makedirs(cfg["scratch_out"], exist_ok=True)
     # the model-progress probe writes markers to its own cache so later checks
     # still see the pristine cache copy

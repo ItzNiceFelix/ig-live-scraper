@@ -40,8 +40,8 @@ Windows/Linux/macOS: any Python 3.8+ works, nothing to install.
 
 Four ways, in order of precedence:
 
-1. `--cookie "sessionid=...; ds_user_id=...; csrftoken=..."`
-2. `export IG_COOKIE="sessionid=...; ds_user_id=...; csrftoken=..."` (Termux-friendly)
+1. `--cookie "sessionid=...; csrftoken=...; ds_user_id=...; mid=...; rur=...; ig_did=..."`
+2. `export IG_COOKIE="sessionid=...; csrftoken=...; ds_user_id=...; mid=...; rur=...; ig_did=..."` (Termux-friendly)
 3. Fill in the `COOKIE = ""` constant at the top of `ig_live_scraper.py`.
 4. Create a `cookies.txt` next to the script (or in the current directory). Both
    formats are auto-detected:
@@ -52,19 +52,63 @@ Four ways, in order of precedence:
      # Netscape HTTP Cookie File
      .instagram.com	TRUE	/	TRUE	1820000000	sessionid	<value>
      .instagram.com	TRUE	/	TRUE	1820000000	csrftoken	<value>
+     .instagram.com	TRUE	/	TRUE	1820000000	ds_user_id	<value>
+     .instagram.com	TRUE	/	TRUE	0	mid	<value>
+     .instagram.com	TRUE	/	TRUE	0	rur	<value>
+     .instagram.com	TRUE	/	TRUE	1820000000	ig_did	<value>
      ```
      (Get one with `yt-dlp --cookies-from-browser chrome --cookies cookies.txt`
      or export it from your browser's cookie store.)
    * **raw one-line cookie string** — the same thing you would paste into
-     `--cookie`, e.g. `sessionid=...; ds_user_id=...; csrftoken=...`
+     `--cookie`, e.g. `sessionid=...; csrftoken=...; ds_user_id=...`
 
-The script prints which source it used (never the value). If nothing is found it
-exits with code 2 and tells you how to set one. In **interactive mode** you are
-offered the chance to paste a cookie on the spot (and optionally save it to
-`cookies.txt` — it is a credential, keep it gitignored).
+The script prints which source it used (never the value). It also prints **which
+names it found and which are missing**, by name only — so a cookie that is
+missing `csrftoken` is reported before the first request instead of surfacing as
+a bare `403`. If nothing is found it exits with code 2 and tells you how to set
+one. In **interactive mode** you are offered the chance to paste a cookie on the
+spot (and optionally save it to `cookies.txt` — it is a credential, keep it
+gitignored).
 
 Get the cookie string from your browser's DevTools on instagram.com
-(Application → Cookies), keeping at least `sessionid`, `ds_user_id`, `csrftoken`.
+(Application → Cookies). A full Instagram cookie has six names:
+
+| Name | Needed? | Why |
+|---|---|---|
+| `sessionid` | **yes** | the account credential; the server rejects a request without it |
+| `csrftoken` | **yes** | becomes the `X-CSRFToken` header (see below); a missing one is a `403` |
+| `ds_user_id` | carried along | sent in the `Cookie` header; the script never reads it by name |
+| `mid` | carried along | same |
+| `rur` | carried along | same |
+| `ig_did` | carried along | same |
+
+Only `sessionid` and `csrftoken` are enforced by Instagram for these endpoints.
+The other four are **carried along**: they travel in the raw `Cookie` header but
+nothing in this script parses them. Keep them anyway — they are part of what the
+browser sends, and a hand-edited file that drops or corrupts one is a common way
+to break a working session.
+
+### Copying a value by hand — quotes and `\054` (read this)
+
+In a `yt-dlp` / Netscape file a value is **not always** the plain text you see in
+DevTools. Cookies frequently contain characters that cannot sit raw in a
+tab-separated line, and they are escaped:
+
+* the whole value may be wrapped in **double quotes** — `"value"`;
+* a literal comma is written as the three characters **`\054`**;
+* a literal newline may be written as **`\n`**.
+
+The script takes field 6 of the line **verbatim** and sends it unchanged, so
+whatever escaping the browser/`yt-dlp` wrote is exactly what Instagram expects.
+
+**Copy the WHOLE `name=value`, quotes and backslashes included.** Dropping the
+surrounding quotes, or "tidying up" `\054` into a bare comma, produces a value
+that *looks* right and does not authenticate. In the example file above, `rur`
+is the name most likely to carry both — it is normally longer than the others
+for exactly this reason.
+
+If in doubt, do not retype a value: copy it whole from the file, or re-export
+`cookies.txt` with `yt-dlp --cookies-from-browser`.
 
 `X-CSRFToken` is taken from the `csrftoken` inside your cookie (override with
 the `IG_CSRFTOKEN` env var if you ever need a different one). This header is
@@ -95,6 +139,39 @@ python ig_live_scraper.py --account tokomasdamaicantik \
 
 Any flag switches it back to the non-interactive path (fully backward compatible).
 
+### Which account is which (measured — do not confuse them)
+
+Two accounts appear throughout this repo's notes; they are **different accounts
+with different corpora**, and pointing a keyword at the wrong one wastes a full
+walk:
+
+| account | posts | videos | notes |
+|---|---|---|---|
+| `tokomasdamaicantik` | ~2303 (page-capped walk; the account has more) | ~1081 | owns the `cekuk/ceguk` transcript corpus (205 live archives) and the `DSwmDTNEQ3i` hit; its live archives carry `Daily Live Streaming` captions in `id_ID` |
+| `babykids_bjstore.pky` | ~2901 | ~672 | its own, smaller live-archive set; a `cekuk`/`ceguk` search over it returns **0 matches** |
+
+A `--cache-dir` belongs to one account (see below), so `cache_ceguk/` is
+`tokomasdamaicantik`'s data — running it against `babykids_bjstore.pky` finds
+nothing, which is correct, not a bug.
+
+A walk that was throttled **resumes by re-running the same command**:
+
+```sh
+# first attempt: THROTTLE at video 640, exit 4, partial results kept
+python ig_live_scraper.py --account tokomasdamaicantik \
+    --keywords "cekuk,ceguk" --out ./out_ceguk --cache-dir ./cache_ceguk --plain
+# ... wait a few hours ...
+# second attempt: prints RESUMING ..., continues at video 641, and the videos
+# already judged (no caption track / reel-short / normal reel) are answered from
+# the probe cache (no request)
+python ig_live_scraper.py --account tokomasdamaicantik \
+    --keywords "cekuk,ceguk" --out ./out_ceguk --cache-dir ./cache_ceguk --plain
+```
+
+`--cache-dir` is **per account**: a cache holds the probe verdicts for ONE
+account's videos, so mixing accounts in one dir makes the counters meaningless.
+Keep one cache dir per account (e.g. `cache_<account>`).
+
 ### Flags
 
 | Flag | Default | Meaning |
@@ -109,7 +186,10 @@ Any flag switches it back to the non-interactive path (fully backward compatible
 | `--cookie` | — | Session cookie string, overrides env/constant/file |
 | `-i`, `--interactive` | off | Force the prompt flow |
 | `--from-cache` | off | Match the cached `.srt` files only — **no Instagram request at all** |
-| `--refresh` | off | Ignore the cache and re-download every subtitle |
+| `--refresh` | off | Ignore the cache and re-download every subtitle (also implies `--no-resume`) |
+| `--delay-min` | `2.0` | Min seconds between media-info probes (`random.uniform(min,max)`) |
+| `--delay-max` | `5.0` | Max seconds between media-info probes; **`0 0` disables pacing** |
+| `--no-resume` | off | Ignore the saved walk checkpoint and start from video 1 |
 | `--feed N` | `3` | Inline match lines printed per kept archive, `0` = none |
 
 Terminal UI (see [Terminal UI](#terminal-ui)):
@@ -186,6 +266,7 @@ Three renderings of the same events:
 | `0` | run finished (matches found, or none — see the summary) |
 | `2` | no usable cookie, or the user aborted the prompt flow |
 | `3` | `--account` does not exist (Instagram answered `User lookup returned null`) |
+| `4` | **the run did not complete its walk**: either a `feedback_required` throttle stopped it mid-walk (partial results kept, `THROTTLE: …` line, `throttle yes at video N/M` in the summary), or every inspected video errored (`BLOCKED: …`) |
 | `130` | interrupted with Ctrl-C |
 
 An unknown username is a **failure**: exit `3` with
@@ -204,7 +285,62 @@ python ig_live_scraper.py --from-cache --account tokomasdamaicantik \
     --keywords "cekuk,ceguk" --out ./out_cekuk
 ```
 
-`--refresh` forces a fresh download (ignores the cache in both directions).
+`--refresh` forces a fresh download (ignores the cache in both directions, and
+implies `--no-resume`).
+
+**Probe cache (the negative cache).** Every probed pk also gets a
+`<code>.probe.json` in the same dir recording the verdict
+(`reel-short` / `normal-reel` / `live-nocaption` / `kept-with-transcript`), the
+live-archive flag, the subtitle locale — or its absence, i.e. no caption track —
+and the duration. This is what makes a long walk survivable: a re-walk reports
+each one as `SKIP cached (<verdict>, probed …) -- no probe sent` and never asks
+Instagram about that pk again. All three skip verdicts are honoured, measured on
+`babykids_bjstore.pky` (672 videos, warm cache):
+
+| verdict | what it means | re-run cost |
+|---|---|---|
+| `live-nocaption` | live archive with no caption track (228) | none |
+| `reel-short` | shorter than `--min-duration-sec` on the DASH manifest (440) | none |
+| `normal-reel` | not a live archive (`is_post_live_clips_media=false`, 4) | none |
+
+A cached skip is a *cached* skip, not a fresh one: the summary counts them as
+`skipped … cached=N` and the `cache` line reports the same number as
+`probe hits=N` (the transcript cache is counted separately). `--refresh`
+bypasses the probe cache and re-judges from scratch.
+
+**Resume checkpoint.** Each walk writes `<account>.progress.json` (page cursor,
+last completed video index, counters) into `--cache-dir`, updating it every 50
+videos and whenever a throttle stops the run. Re-running the same command
+announces `RESUMING <account>: N/M video(s) already done` and continues at that
+video instead of re-probing from the start. `--no-resume` (or `--refresh`) forces
+a fresh walk; the checkpoint is deleted once a walk completes normally.
+
+The checkpoint is keyed to the **same `--max-pages`** it was written with. A
+checkpoint that points past a shorter later enumeration (a smaller `--max-pages`,
+or a shrunken account) is clamped, and the run warns instead of probing nothing —
+re-run with the original `--max-pages`, or pass `--no-resume`.
+
+### Pacing and throttling
+
+The mobile probe (`i.instagram.com/api/v1/media/{pk}/info/`) is the endpoint
+Instagram rate-limits: sustained probing makes it answer
+`400 {"message":"feedback_required", …}` while the *cookie stays valid* (the web
+endpoints keep answering `200`). Three things keep a long walk inside the limit:
+
+1. **Pacing** — `--delay-min`/`--delay-max` (default `2.0`/`5.0`) sleep
+   `random.uniform(min, max)` before every probe; the second (locale) probe of a
+   video waits half that. `--delay-min 0 --delay-max 0` disables pacing entirely
+   (offline tests, or your own measurements). `--delay-min`/`--delay-max` are
+   therefore the *fallback* for the old `SLEEP_ITEM` constant.
+2. **Stop on the first throttle** — the run does **not** continue to the next
+   video. It prints `THROTTLE: … at video N/M`, keeps everything already
+   downloaded/cached, saves the resume point, and exits **4**. Tell it apart from
+   `BLOCKED:` (every probe failed) in the summary: `throttle yes at video N/M`.
+3. **Never ask twice** — the probe cache above.
+
+A stopped run's advice: wait a few hours (only this endpoint is limited), then
+re-run the *same* command — pacing is now on by default and the resumed walk only
+probes the video(s) it had not reached.
 
 `cache/` is gitignored — it is derived data and must never be committed.
 
@@ -244,7 +380,9 @@ so `cekuk` / `ceguk` also surface `cegukan` via the substring rule.
 
 A summary table is printed to stdout at the end:
 `code | duration | matched keywords | #contexts`, plus counters for live archives
-found, kept, skipped (no caption track), reels skipped and errors.
+found, kept, skipped (no caption track, plus `cached=N` for skips answered from
+the probe cache), reels skipped and errors. A `throttle` row appears only on a
+scrape; `throttle no` means the walk ran to its end.
 
 ### Error handling
 
@@ -256,9 +394,24 @@ found, kept, skipped (no caption track), reels skipped and errors.
 * **`401`/`403`/`feedback_required`** → "cookie is dead or the account is
   rate-limited", with the refresh/wait advice. HTTP error bodies are truncated
   to one line instead of dumping the whole HTML page.
+  `feedback_required` (`Coba Lagi Nanti` / "Try Again Later", `is_spam:true`)
+  is usually an **Instagram-side throttle on the mobile media-info endpoint**,
+  not a dead cookie — the web endpoints keep answering `200` for the same
+  session.
+  * **Mid-walk**: the *first* one **stops the walk** (it does not retry the
+    remaining videos), prints
+    `THROTTLE: Instagram refused … at video N/M …`, keeps the partial results,
+    saves the resume point and exits **4**.
+  * **Every inspected video failing** (e.g. already throttled when the run
+    started) prints `BLOCKED: all N inspected video(s) failed` and exits **4**.
+  Both are non-zero, so neither a stopped nor a throttled run can be mistaken
+  for a clean "no keyword matched" — and the summary tells them apart
+  (`throttle yes at video N/M` vs `BLOCKED`).
 * **`429`** → the retry backoff is surfaced (30/60/90 s, 3 tries).
 * **Network/timeout** → retried with backoff, then reported per item.
-* A single failing item never aborts the run.
+* A single failing item never aborts the run (a *throttle* deliberately does —
+  that is the difference between "this item is bad" and "the endpoint is done
+  with us").
 
 ---
 
@@ -284,9 +437,25 @@ found, kept, skipped (no caption track), reels skipped and errors.
 7. **Write** — `.srt` copy + `.json` with per-keyword counts, per-hit timestamps
    and context snippets.
 
-Timing note: a full account walk costs ~1.2 s per video (media info + possible
-locale re-request) plus ~1.5 s per page, so a 2399-post account takes tens of
-minutes the first time — after that, `--from-cache` re-searches in seconds.
+Timing note: a full account walk costs the `--delay-min`/`--delay-max` pause per
+video (default 2–5 s) plus the media-info round trip, plus ~1.5 s per page, so a
+2900-post account takes a couple of hours the first time.
+
+**What the probe cache actually removes on a re-run** (measured on
+`babykids_bjstore.pky`, 672 videos, warm cache): every video is skipped with
+**no media-info request at all**, in three buckets —
+
+| verdict | what it covers | re-run cost |
+|---|---|---|
+| `live-nocaption` | live archive with no caption track (228) | none |
+| `reel-short` | reel shorter than `--min-duration-sec` on the DASH manifest (440) | none |
+| `normal-reel` | not a live archive (`is_post_live_clips_media=false`, 4) | none |
+
+So a warm re-run costs the page walk (~1.5 s/page) plus the pacing, not the
+per-video probes; `--from-cache` skips even the walk and re-searches the local
+transcripts in seconds. Lower the delays at your own risk: Instagram's
+`feedback_required` limit is the thing pacing exists to stay under, and a stopped
+walk costs a re-run plus a wait.
 
 See `FINDINGS.md` for the reverse-engineering notes behind steps 3 and 4.
 
@@ -311,7 +480,7 @@ Not needed to run the scraper; they exist to prove the UI behaves.
 | `ui_harness.py` | offline acceptance harness: ANSI hygiene, single-line progress, table alignment, exit codes, `--help` surface |
 | `tty_demo.py` | renders the UI with `is_tty=True` into a pipe, so the `\r` bar bytes can be measured deterministically |
 | `conpty_run.py` | runs a child under a real Windows pseudoconsole (ConPTY) to verify the live TTY path |
-| `ui_baseline.txt` | saved harness output (PASS=9, FAIL=0, SKIP=0) |
+| `ui_baseline.txt` | saved harness output — **regenerate with `python ui_harness.py --report ui_baseline.txt`**; the tally is whatever that run printed (the file records its own `TALLY:` line) |
 
 ```sh
 python ui_harness.py --color-keys cekuk --progress-extra=--force-progress --cache-dir ./cache

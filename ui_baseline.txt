@@ -1,35 +1,35 @@
 ==============================================================================
-ui_harness — C:\Users\user\AppData\Local\Temp\igscrub\ig_live_scraper.py
-  offline cmd : python -u ig_live_scraper.py --from-cache --keywords=mas --account=dummy_account --out=C:\Users\user\AppData\Local\Temp\igscrub\.ui_harness_out\out --cache-dir=C:\Users\user\AppData\Local\Temp\igscrub\cache
-  progress cmd: python -u ig_live_scraper.py --keywords=cekuk,mas --out=C:\Users\user\AppData\Local\Temp\igscrub\.ui_harness_out\out --cache-dir=C:\Users\user\AppData\Local\Temp\igscrub\.ui_harness_out\progress_cache --account=dummy_account --force-progress
+ui_harness — C:\Users\user\AppData\Local\Temp\igscrub\ig-live-scraper\ig_live_scraper.py
+  offline cmd : python -u ig_live_scraper.py --from-cache --keywords=mas --account=dummy_account --out=C:\Users\user\AppData\Local\Temp\igscrub\ig-live-scraper\.ui_harness_out\out --cache-dir=C:\Users\user\AppData\Local\Temp\igscrub\cache_ceguk
+  progress cmd: python -u ig_live_scraper.py --keywords=cekuk,mas --out=C:\Users\user\AppData\Local\Temp\igscrub\ig-live-scraper\.ui_harness_out\out --cache-dir=C:\Users\user\AppData\Local\Temp\igscrub\ig-live-scraper\.ui_harness_out\progress_cache --account=dummy_account --force-progress
 ==============================================================================
 [PASS] 1. ANSI hygiene
-    NO_COLOR=1     rc=0 stdout=19579B ANSI=0 stderr=0B ANSI=0
-    no env tweaks  rc=0 stdout=19579B ANSI=0 stderr=0B ANSI=0
-    forced colour    rc=0 stdout=2201B ANSI=67 -> colour forced, expected ANSI
+    NO_COLOR=1     rc=0 stdout=122190B ANSI=0 stderr=0B ANSI=0
+    no env tweaks  rc=0 stdout=122190B ANSI=0 stderr=0B ANSI=0
+    forced-colour mode: SKIP (scraper exposes no --color yet; pass --color-keys once it does)
 
 [PASS] 2. Single-line progress
-    source=progress probe stdout=1914B cr=25 lf=17 ratio=1.47 live-frames=6
-    6 in-place bar frame(s) with CR > LF: the bar repaints one line instead of appending new ones
+    source=progress probe stdout=2147B cr=27 lf=18 ratio=1.50 live-frames=7
+    7 in-place bar frame(s) with CR > LF: the bar repaints one line instead of appending new ones
 
 [PASS] 3a. CR handling (progress probe)
-    rc=3 stdout=2086B stderr=0B
+    rc=3 stdout=2104B stderr=0B
     longest CR segment: 235 B; segments >400 B: 0
-    head: b'  \xe2\x9c\x93 cookie: loaded from C:\\Users\\user\\AppData\\Local\\Temp\\igscrub\\cookies.txt (cookie file) (6 names)\r\n\r\n\xe2\x95\xad\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94'
+    head: b'  \xe2\x9c\x93 cookie: loaded from C:\\Users\\user\\AppData\\Local\\Temp\\igscrub\\ig-live-scraper\\cookies.txt (cookie file) -- 6/6 name'
 
 [PASS] 3b. CR handling (offline re-match)
-    rc=0 stdout=19579B stderr=0B
+    rc=0 stdout=122190B stderr=0B
     longest CR segment: 235 B; segments >400 B: 0
-    head: b'  \xe2\x9c\x93 cookie: loaded from C:\\Users\\user\\AppData\\Local\\Temp\\igscrub\\cookies.txt (cookie file) (6 names)\r\n\r\n\xe2\x95\xad\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94'
+    head: b'  \xe2\x9c\x93 cookie: loaded from C:\\Users\\user\\AppData\\Local\\Temp\\igscrub\\ig-live-scraper\\cookies.txt (cookie file) -- 6/6 name'
 
 [PASS] 4a. Table alignment (real run)
-    table rows: 29 (piped table: True)
-      width= 64  '   DSwmDTNEQ3i │  3:54:38 │  3h54m │ mas(emas)x211       │   20 '
-      width= 64  '   Dd0stBfka_F │  3:52:25 │  3h52m │ mas(emas)x267       │   20 '
-      width= 64  '   Dd22firkdJ4 │  0:58:59 │ 58m59s │ mas(emas)x118       │   20 '
+    table rows: 205 (piped table: True)
+      width= 64  '   DS1vpNzkcB_ │  3:53:22 │  3h53m │ mas(emas)x206       │   20 '
+      width= 64  '   DS4UbuZEU70 │  3:53:35 │  3h53m │ mas(emas)x217       │   20 '
+      width= 64  '   DS65SR8Ec8v │  3:52:42 │  3h52m │ mas(emas)x184       │   20 '
       width= 64  '   DdvITqbEd03 │  0:59:44 │ 59m44s │ mas(masuk)x94       │   20 '
       width= 64  '   DdvjFUmkYkT │  3:41:06 │  3h41m │ mas(konfirmasi)x252 │   20 '
-    width histogram: [(64, 29)]
+    width histogram: [(64, 205)]
     every row has identical display width (64)
 
 [PASS] 4b. Width helper self-test
@@ -43,22 +43,42 @@ ui_harness — C:\Users\user\AppData\Local\Temp\igscrub\ig_live_scraper.py
 
 [PASS] 5. Exit codes
     CASE-1 from-cache success        rc=0 (want 0)
-    CASE-2 bad account               rc=3 (want non-zero) -> OK: an unknown username is reported as a normal empty run
-      staged modules: build_cache_manifest.py, cache_inventory.py, ceguk_hits.py, ceguk_inventory.py, check_timestamps.py, conpty_run.py, consolidated_pairs.py, coverage_check.py, fetch_retry.py, fetch_sub.py, followup_report.py, gql_fields.py, gql_test.py, gql_video.py, ig_live_scraper.py, ig_probe.py, ig_probe_final.py, inspect_manifest.py, inspect_nodes.py, inventory_srt.py, keyword_match.py, probe_live.py, probe_old.py, probe_reels.py, q1_acct2.py, q1_analyze.py, q1_analyze2.py, q1_clips.py, q1_diff.py, q1_enum.py, q1_full.py, q1_mobile.py, q1_verify.py, q2_appids.py, q2_clipsuser.py, q2_control.py, q2_dl2.py, q2_dl3.py, q2_dlreel.py, q2_download.py, q2_dump_html.py, q2_feed.py, q2_feed2.py, q2_feedfull.py, q2_feedgql.py, q2_feedweb.py, q2_full_mobile.py, q2_gate.py, q2_hammer.py, q2_liveall.py, q2_locale.py, q2_mid.py, q2_midhdr.py, q2_mobilegql.py, q2_multi.py, q2_posthtml.py, q2_probe.py, q2_reel_check.py, q2_reels.py, q2_reliability.py, q2_variants.py, q2_webappid.py, q2_webpost.py, q2_www.py, report_dates.py, scan2.py, scan3.py, scan_js.py, seed_cache.py, show_ceguk_cues.py, show_srt.py, show_srt2.py, tty_demo.py, ui.py, ux_driver_final.py, xref_results.py
+    CASE-2 bad account               rc=3 (want non-zero) -> OK: exits non-zero on an unknown username
+      reported: "✗ error: account 'nonexistent_zzz_999' not found (4630001 execution error User lookup returned null)"
+      staged modules: conpty_run.py, ig_live_scraper.py, keyword_match.py, seed_cache.py, tty_demo.py, ui.py
     CASE-3 --from-cache without --account  rc=2 -> PASS
       first line: 'usage: ig_live_scraper.py [-h] [--account ACCOUNT] [--keywords KEYWORDS]'
     CASE-4 Ctrl-C handling           handler=True exit130=True
+    CASE-5 all-probes-failed       rc=4 blocked=True
+      errors       1
+      throttle     yes at video 8/19
+    CASE-6 blocked != 0            rc=4 (OK: a throttled run is not mistaken for 'no match')
+    CASE-7 throttle-stop           rc=4 walked_stopped=True partial_kept=True not_blocked=True probes=3
+      inspected    3 | live_archives=2 | kept=0
+      skipped      reel=0 short=0 no_caption=2 cached=0
+      throttle     yes at video 3/5
+    CASE-7b negative-cache reuse  rc=4 fresh_probes=3/5 cached_skips=2 -> OK: the 2 judged videos were answered from the probe cache and never re-requested
+      inspected    5 | live_archives=2 | kept=0
+      skipped      reel=0 short=0 no_caption=4 cached=2
+    CASE-8 resume checkpoint       rc=4 announced=True skipped_to_video51=True fresh_probes=1 (51 = ignored checkpoint) -> OK: restarts at the saved video, not index 0
+      inspected    10 | live_archives=3 | kept=0
+      throttle     yes at video 5/55
+    CASE-7c reel-short cache       run1 short_skipped=True probes=3 | run2 no_reprobe=True cached_line=True probes=3 -> OK: the cached reel-short was honoured with no probe
+      run2> skipped      reel=0 short=1 no_caption=4 cached=3
+      run2> cache        probe hits=3 | transcript hits=0 | transcripts=0
+    CASE-7d honest cache counters  probe_hits=3 cached=3 line='cache probe hits=3 | transcript hits=0 | transcripts=0' -> OK: probe-cache hits are reported and agree with the cached skip counter
+    CASE-9 interactive settings  rc=0 settings_shown=True pacing_row=True resume_row=True no_reask_on_2nd_pass=True cookie_leak=False -> OK: settings step renders once and its knob is never asked again on the cache-only pass
 
 [PASS] 6. --help completeness
-    rc=0 help bytes=2368
+    rc=0 help bytes=2947
     present: --keywords --out --cache-dir --max-pages --from-cache --refresh --cookie --no-color --quiet --plain
     MISSING core flags: none
     MISSING ui flags:   none
     core CLI surface complete
 
 [PASS] 7. Output reaches the pipe
-    offline run rc=0 stdout=19579B stderr=0B
-    out_dir payload files: 29
+    offline run rc=0 stdout=122190B stderr=0B
+    out_dir payload files: 205
     the run's output reaches the consumer's pipe
 
 ==============================================================================
@@ -71,11 +91,17 @@ UI ACCEPTANCE CHECKLIST
  5. from-cache exit 0      offline run succeeds
  6. missing cookie != 0    credential failure exits non-zero
  7. bad account != 0       unknown username is a failure, not a silent empty run
- 8. Ctrl-C clean           exit 130, no traceback on stderr
- 9. --no-color             flag exists + honoured
-10. --quiet                flag exists + suppresses per-item chatter
-11. --plain                flag exists + disables ASCII/unicode box drawing
+ 8. blocked != 0           every-probe-failed (throttle) prints BLOCKED and exits non-zero
+ 9. throttle stops         first feedback_required aborts the walk, keeps partials, exit 4
+10. probe cache            no-caption/reel pk is never probed twice (0 requests on re-run)
+11. reel-short cache       a cached reel-short skip is honoured with NO probe on re-run
+12. honest counters        summary reports probe-cache hits (not transcripts-only)
+13. resume                 a restarted walk continues at the saved video, not index 0
+14. Ctrl-C clean           exit 130, no traceback on stderr
+15. --no-color             flag exists + honoured
+16. --quiet                flag exists + suppresses per-item chatter
+17. --plain                flag exists + disables ASCII/unicode box drawing
 
 ==============================================================================
 TALLY: PASS=9
-harness scratch dir: C:\Users\user\AppData\Local\Temp\igscrub\.ui_harness_out
+harness scratch dir: C:\Users\user\AppData\Local\Temp\igscrub\ig-live-scraper\.ui_harness_out
